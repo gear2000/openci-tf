@@ -23,31 +23,20 @@ def test_lane_graph_is_closed_and_reachable(lane: str) -> None:
             assert "Default" in state, f"{lane}.{name} lacks a safe default"
 
 
-def test_read_graph_contains_no_mutation_states() -> None:
-    states = load_rendered_run_folder_definition("read")["States"]
-    assert "Collect" in states
-    assert "CollectMutation" not in states
-    assert not [name for name in states if "Mutation" in name]
-    assert not [name for name in states if "Safe" in name]
-
-
-@pytest.mark.parametrize("lane", ["apply", "destroy"])
-def test_mutation_graph_contains_no_read_collector_or_safe_variants(lane: str) -> None:
-    states = load_rendered_run_folder_definition(lane)["States"]
-    assert "CollectMutation" in states
-    assert "Collect" not in states
-    assert not [name for name in states if "Safe" in name]
-    for state in states.values():
-        assert "Collect" not in _transition_targets(state)
+def test_every_lane_has_the_same_steps_and_only_a_mutation_names_its_source_plan() -> None:
+    graphs = {lane: load_rendered_run_folder_definition(lane)["States"] for lane in ("read", "apply", "destroy")}
+    assert set(graphs["read"]) == set(graphs["apply"]) == set(graphs["destroy"])
+    named = {lane: "source_plan_run_id.$" in states["SaveFolderEvidence"]["Parameters"] for lane, states in graphs.items()}
+    assert named == {"read": False, "apply": True, "destroy": True}
 
 
 def test_collect_forwards_pipeline_step_index() -> None:
-    read_collect = load_rendered_run_folder_definition("read")["States"]["Collect"][
+    read_collect = load_rendered_run_folder_definition("read")["States"]["SaveFolderEvidence"][
         "Parameters"
     ]
     for lane in ("apply", "destroy"):
         mutation_collect = load_rendered_run_folder_definition(lane)["States"][
-            "CollectMutation"
+            "SaveFolderEvidence"
         ]["Parameters"]
         assert mutation_collect["step_index.$"] == "$.step_index"
     assert read_collect["step_index.$"] == "$.step_index"
@@ -98,7 +87,7 @@ def test_non_pipeline_run_folder_collect_input_includes_step_index() -> None:
         "e": "1787690005089.c7ac9302.f445281ac67b.0",
     }
     inner_event = merge_map_item(map_shared, compact_item)
-    collect_parameters = load_rendered_run_folder_definition("read")["States"]["Collect"][
+    collect_parameters = load_rendered_run_folder_definition("read")["States"]["SaveFolderEvidence"][
         "Parameters"
     ]
     assert collect_parameters["step_index.$"] == "$.step_index"
@@ -131,7 +120,7 @@ def test_each_graph_embeds_only_its_lane_actions() -> None:
         "destroy": {"destroy"},
     }
     for lane, actions in expected.items():
-        choices = load_rendered_run_folder_definition(lane)["States"]["ValidateAction"][
+        choices = load_rendered_run_folder_definition(lane)["States"]["CheckAction"][
             "Choices"
         ]
         assert {choice["StringEquals"] for choice in choices} == actions
@@ -140,22 +129,22 @@ def test_each_graph_embeds_only_its_lane_actions() -> None:
 def test_polling_retry_and_failure_routing_are_collapsed() -> None:
     for lane in ("read", "apply", "destroy"):
         states = load_rendered_run_folder_definition(lane)["States"]
-        assert len(states) == 11
-        assert states["ProbeDone"]["Next"] == "RouteProbeOutcome"
-        assert states["WaitBeforeProbe"] == {
+        assert len(states) == 13
+        assert states["LookForResult"]["Next"] == "WhatHappened"
+        assert {key: value for key, value in states["WaitBeforeChecking"].items() if key != "Comment"} == {
             "Type": "Wait",
             "Seconds": 30,
-            "Next": "ProbeDone",
+            "Next": "LookForResult",
         }
-        assert states["BookkeepCredentialRetry"]["Next"] == "PrepareAndSubmit"
-        assert states["ValidateAction"]["Default"] == "WriteFailureManifest"
-        assert states["WriteFailureManifest"]["Parameters"] == {
+        assert states["RecordRetry"]["Next"] == "SubmitJob"
+        assert states["CheckAction"]["Default"] == "RecordWhyFolderStopped"
+        assert states["RecordWhyFolderStopped"]["Parameters"] == {
             "event.$": "$",
             "execution_started_at.$": "$$.Execution.StartTime",
         }
         assert all(
-            catcher["Next"] in {"RouteProbeOutcome", "WriteFailureManifest"}
-            for name in ("PrepareAndSubmit", "ProbeDone")
+            catcher["Next"] in {"WhatHappened", "RecordWhyFolderStopped"}
+            for name in ("SubmitJob", "LookForResult")
             for catcher in states[name]["Catch"]
         )
         removed = {
@@ -186,7 +175,7 @@ def test_inner_run_folder_workflow_never_requires_codebuild_build_id_on_lambda_p
         serialized = json.dumps(definition)
         assert "build_id" not in serialized
         assert "BuildId" not in serialized
-        prepare = definition["States"]["PrepareAndSubmit"]
+        prepare = definition["States"]["SubmitJob"]
         assert prepare["Type"] == "Task"
         assert "build" not in prepare.get("Parameters", {})
 
@@ -194,7 +183,7 @@ def test_inner_run_folder_workflow_never_requires_codebuild_build_id_on_lambda_p
 def test_every_probe_choice_value_check_has_a_presence_guard() -> None:
     for lane in ("read", "apply", "destroy"):
         route = load_rendered_run_folder_definition(lane)["States"][
-            "RouteProbeOutcome"
+            "WhatHappened"
         ]
         for rule in route["Choices"]:
             checks = rule.get("And", [rule])

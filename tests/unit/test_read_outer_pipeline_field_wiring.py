@@ -213,13 +213,13 @@ def _resolve_item_selector(item_selector: dict, *, state: dict, map_item: dict) 
 
 
 def _assert_read_outer_paths_resolve(state: dict, definition: dict) -> None:
-    render_states = ("RenderPlaceholder", "RenderPR")
+    render_states = ("ShowProgressComment", "SaveResultAndUnlock")
     for name in render_states:
         _resolve_top_level_parameters(definition["States"][name]["Parameters"], state)
 
     map_item = state["map_items"][0]
     _resolve_item_selector(
-        definition["States"]["RunFolders"]["ItemSelector"],
+        definition["States"]["RunFoldersTogether"]["ItemSelector"],
         state=state,
         map_item=map_item,
     )
@@ -272,7 +272,7 @@ def test_pipeline_preview_resolve_emits_pipeline_fields(
     assert all(item["pipeline_plan_focus"] is True for item in resolved["map_items"])
     assert set(resolved["map_shared"]["upstream_urls"]) == {"tofu:1.10.6", "opa:1.23.2"}
     _assert_read_outer_paths_resolve(resolved, read_outer_definition)
-    selector = read_outer_definition["States"]["RunFolders"]["ItemSelector"]
+    selector = read_outer_definition["States"]["RunFoldersTogether"]["ItemSelector"]
     for field in ("rules_commit", "rules_tree"):
         shared = resolved["map_shared"].copy()
         missing = shared.pop(field)

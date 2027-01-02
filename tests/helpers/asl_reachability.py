@@ -14,7 +14,6 @@ from typing import Any
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _OPENCI_TF_MODULE = _REPO_ROOT / "infra/deploy/modules/openci_tf"
 
-_MOCK_LAMBDA = '"arn:aws:lambda:us-east-1:123456789012:function:mock"'
 _MOCK_READ_SFN = '"arn:aws:states:us-east-1:123456789012:stateMachine:mock-read"'
 _MOCK_APPLY_SFN = '"arn:aws:states:us-east-1:123456789012:stateMachine:mock-apply"'
 _MOCK_DESTROY_SFN = '"arn:aws:states:us-east-1:123456789012:stateMachine:mock-destroy"'
@@ -22,7 +21,6 @@ _MOCK_DELIVERY_SFN = '"arn:aws:states:us-east-1:123456789012:stateMachine:mock-g
 
 
 def _substitute_tf_expressions(inner: str) -> str:
-    inner = re.sub(r"local\.lambda_arns\[[^\]]+\]", _MOCK_LAMBDA, inner)
     inner = inner.replace(
         "var.run_folder_apply_state_machine_arn", _MOCK_APPLY_SFN
     )
@@ -117,21 +115,18 @@ def _terraform_eval_locals(locals_hcl: str, expression: str) -> dict[str, Any]:
     return json.loads(encoded)
 
 
+def _render_shared_outer(resource: str) -> dict[str, Any]:
+    source = (_OPENCI_TF_MODULE / "step_function.tf").read_text(encoding="utf-8")
+    resource_block = source.split(f'resource "aws_sfn_state_machine" "{resource}"', 1)[1]
+    inner = _extract_jsonencode_inner(resource_block, "definition = jsonencode({")
+    return _terraform_eval_locals(
+        _combined_outer_locals_hcl() + f"\n\nlocals {{\n  definition = {{\n{inner}\n  }}\n}}\n", "local.definition"
+    )
+
+
 def render_read_outer_definition(action: str = "plan") -> dict[str, Any]:
     _ = action  # Each read-lane machine shares the same ASL shape today.
-    hcl = (
-        _combined_outer_locals_hcl()
-        + """
-
-locals {
-  definition = {
-    StartAt = "ValidateAndResolve"
-    States  = merge(local.read_outer_workflow_states, local.outer_github_delivery_terminal_states)
-  }
-}
-"""
-    )
-    return _terraform_eval_locals(hcl, "local.definition")
+    return _render_shared_outer("read_outer")
 
 
 def _github_pr_delivery_retry_locals_hcl() -> str:
@@ -154,39 +149,16 @@ def render_github_pr_delivery_definition() -> dict[str, Any]:
 
 def render_intent_request_definition(action: str = "apply") -> dict[str, Any]:
     _ = action  # apply-request and destroy-request share one ASL shape today.
-    source = (_OPENCI_TF_MODULE / "step_function.tf").read_text(encoding="utf-8")
-    marker = 'resource "aws_sfn_state_machine" "intent_request"'
-    resource_block = source.split(marker, 1)[1]
-    definition_inner = _extract_jsonencode_inner(resource_block, "definition = jsonencode({")
-    locals_hcl = (
-        _combined_outer_locals_hcl()
-        + """
-
-locals {
-  intent_request_terminal_states = {
-    for name, state in local.outer_github_delivery_terminal_states :
-    name => state
-    if !contains(["RenderPR", "FinalizeAfterRenderFailure", "RenderPRFailed"], name)
-  }
-}
-"""
-        + f"\n\nlocals {{\n  definition = {{\n{definition_inner}\n  }}\n}}\n"
-    )
-    return _terraform_eval_locals(locals_hcl, "local.definition")
+    return _render_shared_outer("intent_request")
 
 
 def render_mutation_outer_definition(resource: str) -> dict[str, Any]:
-    mutation_source = (
-        _OPENCI_TF_MODULE / "step_function_mutation_outer.tf"
-    ).read_text(encoding="utf-8")
-    marker = f'resource "aws_sfn_state_machine" "{resource}"'
-    resource_block = mutation_source.split(marker, 1)[1]
-    definition_inner = _extract_jsonencode_inner(resource_block, "definition = jsonencode({")
-    locals_hcl = (
-        _combined_outer_locals_hcl()
-        + f"\n\nlocals {{\n  definition = {{\n{definition_inner}\n  }}\n}}\n"
-    )
-    return _terraform_eval_locals(locals_hcl, "local.definition")
+    source = (_OPENCI_TF_MODULE / "step_function_mutation_outer.tf").read_text(encoding="utf-8")
+    block = source.split(f'resource "aws_sfn_state_machine" "{resource}"', 1)[1]
+    definition = re.search(r"definition\s*=\s*jsonencode\((local\.[^)]+)\)", block)
+    if definition is None:
+        raise ValueError(f"{resource} has no shared definition")
+    return _terraform_eval_locals(_combined_outer_locals_hcl(), definition.group(1))
 
 
 def collect_transition_targets(state: dict[str, Any]) -> set[str]:

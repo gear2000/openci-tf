@@ -17,6 +17,7 @@ from src.domain.engine.invocation_id import derive_run_id
 from src.domain.formatters.unmerged_apply import UnmergedApply
 from src.domain.run.outcome import is_config_failure
 from src.platform.aws.run_registry.step_index import registry_step_index_from_state
+from src.services.render.run_outcome import missing_folders
 
 logger = get_logger(__name__)
 
@@ -231,19 +232,26 @@ def _pipeline_progress(event: dict[str, Any], action: str) -> int | None:
 def _terminal_status(
     outcomes: list[dict[str, Any]], skipped: list[dict[str, Any]]
 ) -> str:
-    if not outcomes and skipped:
-        return "skipped"
+    """Return the run status. Only an affirmed result of every folder is a success."""
+    if not outcomes:
+        # A run without any work says so itself, and its caller states that it succeeded.
+        return "skipped" if skipped else "failed"
     terminal = "succeeded"
     for item in outcomes + skipped:
-        status = str(item.get("status") or "")
-        if (
-            status in {"failed", "infrastructure_error"}
-            or item.get("succeeded") is False
-        ):
-            return "failed"
-        if status == "in_progress":
+        if item.get("status") == "in_progress":
             terminal = "skipped"
+        elif item.get("status") not in {None, "succeeded"} or item.get("succeeded", True) is not True:
+            return "failed"
+        elif item.get("status") is None and "succeeded" not in item:
+            return "failed"
     return terminal
+
+
+def _run_terminal_status(
+    event: dict[str, Any], outcomes: list[dict[str, Any]], skipped: list[dict[str, Any]]
+) -> str:
+    """Return the run status, and never a success while a resolved folder has no result."""
+    return "failed" if missing_folders(event, outcomes, skipped) else _terminal_status(outcomes, skipped)
 
 
 def _run_drift_detected(
@@ -343,12 +351,12 @@ def _persist_folder_records(
 ) -> str:
     """Write folder rows and console warnings. Leave the run row non-terminal."""
     if not os.environ.get("RUN_REGISTRY_TABLE_NAME"):
-        return _terminal_status(outcomes, skipped or list(event.get("skipped", [])))
-    from src.platform.aws.run_registry import put_folder_record
+        return _run_terminal_status(event, outcomes, skipped or list(event.get("skipped", [])))
+    from src.platform.aws.run_registry import get_folder_attempt, put_folder_record
 
     run_id = _resolve_run_id(event)
     skipped_items = skipped if skipped is not None else list(event.get("skipped", []))
-    terminal = _terminal_status(outcomes, skipped_items)
+    terminal = _run_terminal_status(event, outcomes, skipped_items)
     for outcome in outcomes + skipped_items:
         status = str(
             outcome.get("status")
@@ -378,6 +386,9 @@ def _persist_folder_records(
                     else None,
                     step_index=registry_step_index_from_state(outcome.get("step_index")),
                 )
+            continue
+        if status == "infrastructure_error" and get_folder_attempt(run_id, folder, int(outcome.get("attempt") or 0)):
+            # The parent could not confirm the record. The folder's own saved result stays as it is.
             continue
         execution_id = outcome.get("execution_id") or outcome.get("exec_id")
         if not isinstance(execution_id, str):
@@ -486,24 +497,6 @@ def _finalize_run_registry(
     _grant_pipeline_checkpoint_registry(event, action, terminal)
 
 
-def _persist_terminal_job_result(
-    event: dict[str, Any],
-    outcomes: list[dict[str, Any]],
-    action: str,
-    *,
-    skipped: list[dict[str, Any]] | None = None,
-    unmerged: dict[str, UnmergedApply] | None = None,
-    terminal_override: str | None = None,
-) -> str:
-    """Persist folder evidence and terminal run status before deferred GitHub delivery."""
-    computed = _persist_folder_records(
-        event, outcomes, action, skipped=skipped, unmerged=unmerged
-    )
-    terminal = terminal_override if terminal_override is not None else computed
-    _terminalize_run_registry(event, outcomes, action, terminal, skipped=skipped)
-    return terminal
-
-
 def _update_run_registry(
     event: dict[str, Any],
     outcomes: list[dict[str, Any]],
@@ -511,8 +504,10 @@ def _update_run_registry(
     *,
     skipped: list[dict[str, Any]] | None = None,
     unmerged: dict[str, UnmergedApply] | None = None,
+    terminal_override: str | None = None,
 ) -> None:
-    terminal = _persist_folder_records(
+    computed = _persist_folder_records(
         event, outcomes, action, skipped=skipped, unmerged=unmerged
     )
+    terminal = terminal_override or computed
     _finalize_run_registry(event, outcomes, action, terminal, skipped=skipped)

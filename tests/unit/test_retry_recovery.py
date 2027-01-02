@@ -14,6 +14,7 @@ from src.services.render import handler as render
 from src.services.run_folder import persist_retry_attempt, poll_done, write_failure_manifest
 from tests.helpers.asl_reachability import render_read_outer_definition
 from tests.helpers.read_outer_walk import RUN_ID, ReadRun
+from tests.helpers.recorded_folder import record_success
 
 _FOLDER = "infra/a"
 _INITIAL = compose_execution_id(RUN_ID, _FOLDER, 0)
@@ -93,10 +94,10 @@ def test_repeated_mutation_render_cannot_release_next_owner(monkeypatch, run, ac
     state = _initial_state(action)
     run.locks[_FOLDER] = _INITIAL
     monkeypatch.setattr(render, "list_text_prefix", lambda *_: {})
-    outcome = render.handler({
-        "normalize_folder_outcome": True,
-        "state": {**state, "child_execution": _retry_output(state)},
-    }, None)
+    _retry(state)
+    monkeypatch.setattr(render, "_verified_manifest", lambda *_a, **_k: None)
+    child = record_success(monkeypatch, state, attempt=1)
+    outcome = render.handler({"normalize_folder_outcome": True, "state": {**state, "child_execution": child}}, None)
     event = {
         "run_id": RUN_ID, "action": action, "outcomes": [outcome],
         "webhook_info": {"repo_name": "org/repo", "pr_number": 1, "commit_hash": "a" * 40},
@@ -115,6 +116,7 @@ def test_repeated_mutation_render_cannot_release_next_owner(monkeypatch, run, ac
 @pytest.mark.parametrize("action", ["plan", "apply", "destroy"])
 @pytest.mark.parametrize("in_flight", [False, True])
 def test_deadline_records_the_accepted_retry_in_all_failure_evidence(monkeypatch, run, action, in_flight):
+    monkeypatch.setattr(poll_done, "get_bounded_json_with_meta", lambda *_args: (None, None))
     state = _retry(_initial_state(action))
     if in_flight:
         # Earlier bookkeeping left this original Map ID in the state.
@@ -148,6 +150,7 @@ def test_retry_failing_before_acceptance_has_its_own_execution_id(run):
 
 @pytest.mark.parametrize(("first_drift", "aggregate"), [(True, True), (False, None), (None, None)])
 def test_later_retry_timeout_replays_original_step_and_preserves_drift(monkeypatch, first_drift, aggregate):
+    monkeypatch.setattr(poll_done, "get_bounded_json_with_meta", lambda *_args: (None, None))
     monkeypatch.setenv("RUN_REGISTRY_TABLE_NAME", "registry")
     monkeypatch.setenv("TMP_BUCKET_NAME", "tmp")
     monkeypatch.setenv("DONE_BUCKET_NAME", "done")

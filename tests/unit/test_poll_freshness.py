@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from src.platform.aws import engine
 from src.services.run_folder import poll_done
 
 
@@ -99,7 +100,7 @@ def test_probe_reuses_build_id_from_previous_probe(monkeypatch):
     )
     resolver_calls = []
     monkeypatch.setattr(
-        poll_done.engine,
+        engine,
         "resolve_codebuild_build_id",
         lambda *_args, **_kwargs: resolver_calls.append(True),
     )
@@ -119,12 +120,13 @@ def test_probe_reuses_build_id_from_previous_probe(monkeypatch):
     assert resolver_calls == []
 
 
-def test_probe_returns_expired_without_reading_s3(monkeypatch):
+def test_probe_at_the_deadline_looks_once_and_expires(monkeypatch):
+    monkeypatch.setenv("DONE_BUCKET_NAME", "done")
     read = []
     monkeypatch.setattr(
         poll_done,
         "get_bounded_json_with_meta",
-        lambda *_args: read.append(True),
+        lambda *_args: read.append(True) or (None, None),
     )
     result = poll_done.handler(
         {
@@ -135,7 +137,7 @@ def test_probe_returns_expired_without_reading_s3(monkeypatch):
     )
     assert result["probe_status"] == "expired"
     assert "deadline exceeded" in result["failure_reason"]
-    assert read == []
+    assert read == [True]
 
 
 def test_probe_returns_pending_for_trigger_mismatch_then_complete(monkeypatch):

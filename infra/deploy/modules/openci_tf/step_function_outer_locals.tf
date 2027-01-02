@@ -58,55 +58,31 @@ locals {
     "execution_arn.$"         = "$$.Execution.Id"
   }
 
-  outer_github_delivery_terminal_states = {
-    StartGithubDelivery = {
+  lambda_service_retry = [{
+    ErrorEquals     = ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"]
+    IntervalSeconds = 1
+    MaxAttempts     = 3
+    BackoffRate     = 2.0
+  }]
+
+  # How every parent run ends once its work is over. The work decides the color of the run.
+  # The pull request comment never does.
+  outer_ending_states = {
+    RecordStoppedRun = {
       Type     = "Task"
-      Resource = "arn:aws:states:::states:startExecution"
+      Comment  = "Saves why the run stopped, keeps finished folders and releases the locks."
+      Resource = local.lambda_arns["render-pr"]
       Parameters = {
-        StateMachineArn = local.github_pr_delivery_step_function_arn
-        "Name.$"        = "States.Format('pub-{}', $.run_id)"
-        Input           = local.outer_github_delivery_start_input
+        record_stopped_run       = true
+        defer_github_publication = true
+        "state.$"                = "$"
+        "execution_arn.$"        = "$$.Execution.Id"
       }
-      ResultPath = null
-      Retry = [{
-        ErrorEquals     = ["States.ServiceException", "States.TaskFailed", "States.Timeout", "States.ThrottlingException", "States.SdkClientException"]
-        IntervalSeconds = 2
-        MaxAttempts     = 5
-        BackoffRate     = 2.0
-      }]
-      Catch = [
-        { ErrorEquals = ["States.ExecutionAlreadyExists"], ResultPath = null, Next = "RouteAfterGithubDelivery" },
-        { ErrorEquals = ["States.ALL"], ResultPath = null, Next = "GithubDeliveryStartFailed" },
-      ]
-      Next = "RouteAfterGithubDelivery"
-    }
-    GithubDeliveryStartFailed = {
-      Type  = "Fail"
-      Error = "GithubDeliveryStartFailed"
-      Cause = "deferred GitHub publication delivery could not be started"
-    }
-    RouteAfterGithubDelivery = {
-      Type = "Choice"
-      Choices = [
-        {
-          And = [
-            { Variable = "$.render_flags.execution_failed", IsPresent = true },
-            { Variable = "$.render_flags.execution_failed", BooleanEquals = true },
-          ]
-          Next = "FinalizeRun"
-        },
-      ]
-      Default = "Done"
-    }
-    RenderPR = {
-      Type       = "Task"
-      Resource   = local.lambda_arns["render-pr"]
-      Parameters = local.outer_render_pr_parameters
       ResultPath = "$.render_flags"
-      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FinalizeAfterRenderFailure" }]
-      Next       = "RouteAfterRender"
+      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "RecoverSavedResult" }]
+      Next       = "IsDeliveryPending"
     }
-    RouteAfterRender = {
+    IsDeliveryPending = {
       Type = "Choice"
       Choices = [
         {
@@ -114,89 +90,214 @@ locals {
             { Variable = "$.render_flags.pending_publication", IsPresent = true },
             { Variable = "$.render_flags.pending_publication", BooleanEquals = true },
           ]
-          Next = "StartGithubDelivery"
+          Next = "StartCommentDelivery"
         },
         {
           And = [
-            { Variable = "$.config_resolution_failed", IsPresent = true },
-            { Variable = "$.config_resolution_failed", BooleanEquals = true },
+            { Variable = "$.render_flags.registry_only", IsPresent = true },
+            { Variable = "$.render_flags.registry_only", BooleanEquals = true },
           ]
-          Next = "FinalizeRun"
+          Next = "DecideRunOutcome"
+        },
+      ]
+      Default = "OutcomeUnavailable"
+    }
+    StartCommentDelivery = {
+      Type     = "Task"
+      Comment  = "Starts the workflow that posts the comment. It can be retried without repeating any command."
+      Resource = "arn:aws:states:::states:startExecution"
+      Parameters = {
+        StateMachineArn = local.github_pr_delivery_step_function_arn
+        "Name.$"        = "States.Format('pub-{}', $.run_id)"
+        Input           = local.outer_github_delivery_start_input
+      }
+      ResultPath = null
+      Retry = [
+        { ErrorEquals = local.delivery_already_started_errors, MaxAttempts = 0 },
+        {
+          ErrorEquals     = ["States.ServiceException", "States.TaskFailed", "States.Timeout", "States.ThrottlingException", "States.SdkClientException"]
+          IntervalSeconds = 2
+          MaxAttempts     = 5
+          BackoffRate     = 2.0
+        },
+      ]
+      Catch = [
+        { ErrorEquals = local.delivery_already_started_errors, ResultPath = null, Next = "DecideRunOutcome" },
+        { ErrorEquals = ["States.ALL"], ResultPath = null, Next = "DeliveryStartFailed" },
+      ]
+      Next = "DecideRunOutcome"
+    }
+    DeliveryStartFailed = {
+      Type      = "Fail"
+      Comment   = "The commands are over. Only the start of the comment delivery was not confirmed."
+      Error     = "GithubDeliveryStartFailed"
+      CausePath = "States.Format('{} The delivery of its comment was not confirmed to start.', $.render_flags.outcome_cause)"
+    }
+    DecideRunOutcome = {
+      Type    = "Choice"
+      Comment = "Looks at the work only. A delivered comment never makes a failed run green."
+      Choices = [
+        {
+          And = [
+            { Variable = "$.render_flags.blocked", IsPresent = true },
+            { Variable = "$.render_flags.blocked", BooleanEquals = true },
+            { Variable = "$.render_flags.outcome_cause", IsPresent = true },
+          ]
+          Next = "Blocked"
         },
         {
           And = [
             { Variable = "$.render_flags.execution_failed", IsPresent = true },
             { Variable = "$.render_flags.execution_failed", BooleanEquals = true },
+            { Variable = "$.render_flags.outcome_cause", IsPresent = true },
           ]
-          Next = "FinalizeRun"
+          Next = "RunFailed"
+        },
+        {
+          And = [
+            { Variable = "$.render_flags.execution_failed", IsPresent = true },
+            { Variable = "$.render_flags.execution_failed", BooleanEquals = false },
+            { Variable = "$.config_resolution_failed", IsPresent = false },
+          ]
+          Next = "Done"
         },
       ]
-      Default = "Done"
-    }
-    FinalizeAfterRenderFailure = {
-      Type       = "Task"
-      Resource   = local.lambda_arns["finalize-run"]
-      ResultPath = null
-      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FinalizeRunFailed" }]
-      Next       = "RenderPRFailed"
-    }
-    RenderPRFailed = {
-      Type  = "Fail"
-      Error = "RenderPRFailed"
-      Cause = "final PR render failed"
-    }
-    RenderPipelineFailure = {
-      Type     = "Task"
-      Resource = local.lambda_arns["render-pr"]
-      Parameters = {
-        defer_github_publication = true
-        "pipeline_failure.$"     = "$.pipeline_failure"
-        "webhook_info.$"         = "$.webhook_info"
-        "settings.$"             = "$.settings"
-        "action.$"               = "$.action"
-        "run_id.$"               = "$.run_id"
-        "notification_target.$"  = "$.notification_target"
-        "folders.$"              = "$.folders"
-        "all_flag.$"             = "$.all_flag"
-        "affected_flag.$"        = "$.affected_flag"
-        "execution_arn.$"        = "$$.Execution.Id"
-      }
-      ResultPath = "$.render_flags"
-      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FinalizeRun" }]
-      Next       = "RouteAfterRender"
-    }
-    FinalizeRun = {
-      Type       = "Task"
-      Resource   = local.lambda_arns["finalize-run"]
-      ResultPath = null
-      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FinalizeRunFailed" }]
-      Next       = "PipelineFailed"
-    }
-    PipelineFailed = {
-      Type  = "Fail"
-      Error = "PipelineFailed"
-      Cause = "openci-tf outer pipeline failed"
-    }
-    FinalizeRunFailed = {
-      Type  = "Fail"
-      Error = "FinalizeRunFailed"
-      Cause = "registry finalization failed"
+      Default = "OutcomeUnavailable"
     }
     Done = { Type = "Pass", End = true }
+    Blocked = {
+      Type      = "Fail"
+      Comment   = "Another run holds a folder. Nothing failed here."
+      Error     = "PipelineFailed"
+      CausePath = "$.render_flags.outcome_cause"
+    }
+    RunFailed = {
+      Type      = "Fail"
+      Comment   = "A folder failed or its result is unknown. The cause names the first one."
+      Error     = "PipelineFailed"
+      CausePath = "$.render_flags.outcome_cause"
+    }
+    OutcomeUnavailable = {
+      Type  = "Fail"
+      Error = "OutcomeUnavailable"
+      Cause = "The run ended without a readable outcome. Check its folders before you run it again."
+    }
+    RecoverSavedResult = {
+      Type     = "Task"
+      Comment  = "Looks for a result that was saved although its reply was lost. Never repeats a command."
+      Resource = local.lambda_arns["render-pr"]
+      Parameters = {
+        recover_saved_result = true
+        "state.$"            = "$"
+      }
+      ResultPath = "$.render_flags"
+      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "NoteRecoveryFailed" }]
+      Next       = "WasResultSaved"
+    }
+    NoteRecoveryFailed = {
+      Type       = "Pass"
+      Result     = { recovery = "uncertain", outcome_cause = "The run stopped while it saved its result." }
+      ResultPath = "$.render_flags"
+      Next       = "CloseRunAndUnlock"
+    }
+    WasResultSaved = {
+      Type    = "Choice"
+      Choices = [local.result_was_saved_choice]
+      Default = "CloseRunAndUnlock"
+    }
+    CloseRunAndUnlock = {
+      Type       = "Task"
+      Resource   = local.lambda_arns["finalize-run"]
+      ResultPath = null
+      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "CleanupFailed" }]
+      Next       = "ResultUnavailable"
+    }
+    ResultUnavailable = {
+      Type      = "Fail"
+      Error     = "RenderPRFailed"
+      CausePath = "States.Format('{} The result of this run could not be saved.', $.render_flags.outcome_cause)"
+    }
+    CleanupFailed = {
+      Type      = "Fail"
+      Error     = "FinalizeRunFailed"
+      CausePath = "States.Format('{} The run could not be closed, so a folder can still be locked.', $.render_flags.outcome_cause)"
+    }
+  }
+
+  # Step Functions reports a used execution name under the first name. The second is kept for older runs.
+  delivery_already_started_errors = ["StepFunctions.ExecutionAlreadyExistsException", "States.ExecutionAlreadyExists"]
+
+  result_was_saved_choice = {
+    Variable     = "$.render_flags.recovery"
+    StringEquals = "saved"
+    Next         = "IsDeliveryPending"
+  }
+
+  save_result_states = {
+    SaveResultAndUnlock = {
+      Type       = "Task"
+      Comment    = "Saves the outcome and the comment texts, then releases the locks. Posts nothing."
+      Resource   = local.lambda_arns["render-pr"]
+      Parameters = local.outer_render_pr_parameters
+      ResultPath = "$.render_flags"
+      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "NoteSaveFailed" }]
+      Next       = "IsDeliveryPending"
+    }
+    NoteSaveFailed = {
+      Type       = "Pass"
+      Result     = { failed_step = "RenderPR", first_cause = "The run stopped while it saved its result." }
+      ResultPath = "$.pipeline_failure"
+      Next       = "RecoverSavedResult"
+    }
+  }
+
+  resolve_folders_state = {
+    Type     = "Task"
+    Comment  = "Reads the folder settings, pins the work and locks every folder."
+    Resource = local.lambda_arns["validate-and-resolve"]
+    Catch = [
+      { ErrorEquals = ["ConfigResolutionError"], ResultPath = null, Next = "KeepConfigError" },
+      { ErrorEquals = ["States.ALL"], ResultPath = null, Next = "NoteResolveFailed" },
+    ]
+    Next = "ShowProgressComment"
+  }
+
+  # A Catch cannot shape its input, so this task turns the failed resolution into a result to save.
+  keep_config_error_state = {
+    Type     = "Task"
+    Resource = local.lambda_arns["render-pr"]
+    Parameters = {
+      normalize_config_error = true
+      "state.$"              = "$"
+    }
+    Retry = local.lambda_service_retry
+    Catch = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "NoteResolveFailed" }]
+    Next  = "SaveResultAndUnlock"
+  }
+
+  note_resolve_failed_state = {
+    Type = "Pass"
+    Result = {
+      failed_step = "ValidateAndResolve"
+      first_cause = "The folders could not be resolved and locked. No folder was started."
+    }
+    ResultPath = "$.pipeline_failure"
+    Next       = "RecordStoppedRun"
+  }
+
+  # The folder run returns a record. This task checks that the record belongs to this folder and attempt.
+  keep_folder_result_parameters = {
+    normalize_folder_outcome = true
+    "state.$"                = "$"
   }
 
   read_outer_workflow_states = {
-    ValidateAndResolve = {
+    ResolveFoldersAndLock = local.resolve_folders_state
+    KeepConfigError       = local.keep_config_error_state
+    NoteResolveFailed     = local.note_resolve_failed_state
+    ShowProgressComment = {
       Type     = "Task"
-      Resource = local.lambda_arns["validate-and-resolve"]
-      Catch = [
-        { ErrorEquals = ["ConfigResolutionError"], ResultPath = null, Next = "NormalizeConfigError" },
-        { ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FailValidateAndResolve" },
-      ]
-      Next = "RenderPlaceholder"
-    }
-    RenderPlaceholder = {
-      Type     = "Task"
+      Comment  = "Shows the folders on the pull request. The run goes on when this fails."
       Resource = local.lambda_arns["render-pr"]
       Parameters = {
         placeholder             = true
@@ -215,26 +316,17 @@ locals {
         outcomes                = []
       }
       ResultPath = null
-      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "NextStep" }]
-      Next       = "NextStep"
+      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "AnyFoldersToRun" }]
+      Next       = "AnyFoldersToRun"
     }
-    NormalizeConfigError = {
-      Type     = "Task"
-      Resource = local.lambda_arns["render-pr"]
-      Parameters = {
-        normalize_config_error = true
-        "state.$"              = "$"
-      }
-      Retry = [{ ErrorEquals = ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], IntervalSeconds = 1, MaxAttempts = 3, BackoffRate = 2.0 }]
-      Next  = "RenderPR"
-    }
-    NextStep = {
+    AnyFoldersToRun = {
       Type    = "Choice"
-      Choices = [{ Variable = "$.map_items[0]", IsPresent = true, Next = "RunFolders" }]
-      Default = "RenderPR"
+      Choices = [{ Variable = "$.map_items[0]", IsPresent = true, Next = "RunFoldersTogether" }]
+      Default = "SaveResultAndUnlock"
     }
-    RunFolders = {
+    RunFoldersTogether = {
       Type           = "Map"
+      Comment        = "Runs the folders side by side. One failed folder does not stop the others."
       ItemsPath      = "$.map_items"
       MaxConcurrency = var.run_folder_max_concurrency
       ResultPath     = "$.outcomes"
@@ -260,77 +352,92 @@ locals {
         "ssm_openci_tf_github_token.$" = "$.map_shared.ssm_openci_tf_github_token"
         "ssm_infracost_api_key.$"      = "$.map_shared.ssm_infracost_api_key"
       }
-      Catch = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FailRunFolders" }]
+      Catch = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "NoteFoldersFailed" }]
       Iterator = {
         StartAt = "RunFolder"
         States = {
           RunFolder = {
             Type       = "Task"
+            Comment    = "Green means that a result came back. The result itself can be a failed one."
             Resource   = "arn:aws:states:::states:startExecution.sync:2"
             Parameters = { "StateMachineArn" = var.run_folder_state_machine_arn, "Input.$" = "$" }
             ResultPath = "$.child_execution"
-            Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "NormalizeFolderOutcome" }]
-            Next       = "NormalizeFolderOutcome"
+            Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "KeepFolderResult" }]
+            Next       = "KeepFolderResult"
           }
-          NormalizeFolderOutcome = {
-            Type     = "Task"
-            Resource = local.lambda_arns["render-pr"]
+          KeepFolderResult = {
+            Type       = "Task"
+            Resource   = local.lambda_arns["render-pr"]
+            Parameters = local.keep_folder_result_parameters
+            Retry      = local.lambda_service_retry
+            Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "KeepUncheckedFolder" }]
+            End        = true
+          }
+          KeepUncheckedFolder = {
+            Type    = "Pass"
+            Comment = "The result could not be checked. The other folders keep theirs."
             Parameters = {
-              normalize_folder_outcome = true
-              "state.$"                = "$"
+              "folder.$"       = "$.folder"
+              "account_id.$"   = "$.account_id"
+              "execution_id.$" = "$.execution_id"
+              "attempt.$"      = "$.attempt"
+              "step_index.$"   = "$.step_index"
+              status           = "infrastructure_error"
+              succeeded        = false
+              error            = "the folder result could not be checked"
             }
-            Retry = [{ ErrorEquals = ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], IntervalSeconds = 1, MaxAttempts = 3, BackoffRate = 2.0 }]
-            End   = true
+            End = true
           }
         }
       }
-      Next = "RenderPR"
+      Next = "SaveResultAndUnlock"
     }
-    FailValidateAndResolve = {
+    NoteFoldersFailed = {
       Type       = "Pass"
-      Result     = { failed_step = "ValidateAndResolve" }
+      Result     = { failed_step = "RunFolders", first_cause = "The folder loop stopped before it returned its results." }
       ResultPath = "$.pipeline_failure"
-      Next       = "RenderPipelineFailure"
-    }
-    FailRunFolders = {
-      Type       = "Pass"
-      Result     = { failed_step = "RunFolders" }
-      ResultPath = "$.pipeline_failure"
-      Next       = "RenderPipelineFailure"
+      Next       = "RecordStoppedRun"
     }
   }
 
   intent_request_workflow_states = {
-    CreateIntent = {
+    AskForApproval = {
       Type     = "Task"
+      Comment  = "Checks the plan and asks for the approval. Changes nothing in the account."
       Resource = local.lambda_arns["intent-create"]
-      Catch    = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FailCreateIntent" }]
-      Next     = "RouteAfterIntent"
+      Catch    = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "NoteRequestFailed" }]
+      Next     = "WasRequestAccepted"
     }
-    RouteAfterIntent = {
+    WasRequestAccepted = {
       Type = "Choice"
-      Choices = [{
-        And = [
-          { Variable = "$.intent_failed", IsPresent = true },
-          { Variable = "$.intent_failed", BooleanEquals = true },
-        ]
-        Next = "IntentFailed"
-      }]
-      Default = "Done"
+      Choices = [
+        {
+          And = [
+            { Variable = "$.intent_failed", IsPresent = true },
+            { Variable = "$.intent_failed", BooleanEquals = true },
+          ]
+          Next = "RequestRefused"
+        },
+        {
+          And = [
+            { Variable = "$.intent_created", IsPresent = true },
+            { Variable = "$.intent_created", BooleanEquals = true },
+          ]
+          Next = "Done"
+        },
+      ]
+      Default = "NoteRequestFailed"
     }
-    IntentFailed = {
+    RequestRefused = {
       Type  = "Fail"
       Error = "IntentFailed"
-      Cause = "apply/destroy intent gate failed"
+      Cause = "The request was refused. The run has the recorded reason. Nothing was changed."
     }
-    FailCreateIntent = {
-      Type = "Pass"
-      Parameters = {
-        failed_step = "CreateIntent"
-        "action.$"  = "$.action"
-      }
+    NoteRequestFailed = {
+      Type       = "Pass"
+      Result     = { failed_step = "CreateIntent", first_cause = "The approval request was not confirmed. Nothing was changed." }
       ResultPath = "$.pipeline_failure"
-      Next       = "RenderPipelineFailure"
+      Next       = "RecordStoppedRun"
     }
   }
 }

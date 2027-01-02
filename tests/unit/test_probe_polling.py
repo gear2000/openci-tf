@@ -11,7 +11,7 @@ from tests.helpers.rendered_run_folder_asl import load_rendered_run_folder_defin
 @pytest.mark.parametrize("lane", ["read", "apply", "destroy"])
 def test_probe_retries_only_lambda_service_errors(lane: str) -> None:
     """CredentialExpiredError has its own route, so States.ALL must not be retried."""
-    probe = load_rendered_run_folder_definition(lane)["States"]["ProbeDone"]
+    probe = load_rendered_run_folder_definition(lane)["States"]["LookForResult"]
     assert probe.get("Retry") == [
         {
             "ErrorEquals": [

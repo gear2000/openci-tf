@@ -324,7 +324,7 @@ def _read_outer_workflow_state_block(state_name: str) -> str:
 
 
 def test_rendered_asl_placeholder_discards_lambda_result():
-    block = _read_outer_workflow_state_block("RenderPlaceholder")
+    block = _read_outer_workflow_state_block("ShowProgressComment")
     assert "ResultPath = null" in block
 
 
@@ -566,7 +566,7 @@ def test_rendered_outer_map_item_selector_merges_shared_fields():
     source = Path("infra/deploy/modules/openci_tf/step_function_outer_locals.tf").read_text(
         encoding="utf-8"
     )
-    block = _read_outer_workflow_state_block("RunFolders")
+    block = _read_outer_workflow_state_block("RunFoldersTogether")
     assert "ItemSelector" in block
     for field in (
         "upstream_urls",
@@ -583,7 +583,7 @@ def test_rendered_outer_map_item_selector_merges_shared_fields():
     assert '"pipeline_plan_focus.$"        = "$$.Map.Item.Value.pipeline_plan_focus"' in block
     render_pr_params = source.split("outer_render_pr_parameters = {", 1)[1].split("\n  }", 1)[0]
     assert '"pipeline_plan_focus.$"  = "$.pipeline_plan_focus"' in render_pr_params
-    placeholder = _read_outer_workflow_state_block("RenderPlaceholder")
+    placeholder = _read_outer_workflow_state_block("ShowProgressComment")
     assert '"pipeline_plan_focus.$" = "$.pipeline_plan_focus"' in placeholder
 
 
@@ -803,7 +803,7 @@ def test_credential_expiry_derived_before_output_stripped(monkeypatch):
 def test_rendered_asl_probe_routes_catchable_failures():
     from tests.helpers.rendered_run_folder_asl import load_rendered_run_folder_definition
 
-    probe = load_rendered_run_folder_definition("read")["States"]["ProbeDone"]
+    probe = load_rendered_run_folder_definition("read")["States"]["LookForResult"]
     assert probe["ResultPath"] == "$.probe"
     assert probe["Catch"][1]["ErrorEquals"] == ["States.ALL"]
-    assert probe["Catch"][1]["Next"] == "WriteFailureManifest"
+    assert probe["Catch"][1]["Next"] == "RecordWhyFolderStopped"

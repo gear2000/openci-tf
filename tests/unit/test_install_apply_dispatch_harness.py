@@ -266,7 +266,7 @@ def test_lambda_connection_closed_uses_single_invoke_attempt(
     event = harness.event()
     _register_pin(table, event, "lambda")
 
-    with pytest.raises(ConnectionClosedError):
+    with pytest.raises(EngineAckError, match="outcome unknown"):
         handler_mod.handler(event, None)
     client.invoke.assert_called_once()
 

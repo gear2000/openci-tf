@@ -13,7 +13,7 @@ from functools import lru_cache
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import BotoCoreError, ClientError, IncompleteReadError
 
 from src.core.aws_ids import is_valid_codebuild_build_id
 from src.core.errors import EngineAckError
@@ -72,7 +72,7 @@ def invoke_init_job(function_name: str, payload: dict) -> dict:
         raise EngineAckError("engine init handler failed")
     try:
         ack = json.loads(response["Payload"].read())
-    except ClientError:
+    except (ClientError, IncompleteReadError):
         raise EngineAckError("engine acknowledgement unavailable") from None
     except (TypeError, ValueError) as error:
         raise EngineAckError("malformed engine acknowledgement") from error
@@ -91,12 +91,21 @@ def resolve_codebuild_build_id(
     sleep_seconds: float = 1.0,
     max_pages: int = 5,
     page_size: int = 10,
+    give_up_at: float = math.inf,
 ) -> str | None:
-    """Locate the real CodeBuild build ID for one engine submission via TRIGGER_ID."""
+    """Locate the real CodeBuild build ID for one engine submission via TRIGGER_ID.
+
+    No wait follows the last look, and no wait ends at or after ``give_up_at``.
+    """
     if not project_name or not trigger_id:
         return None
     client = _codebuild_client()
-    for _ in range(max_attempts):
+    for attempt in range(max_attempts):
+        if attempt:
+            if time.time() + sleep_seconds >= give_up_at:
+                return None
+            if sleep_seconds > 0:
+                time.sleep(sleep_seconds)
         next_token: str | None = None
         for _ in range(max_pages):
             request: dict[str, object] = {"projectName": project_name}
@@ -134,22 +143,20 @@ def resolve_codebuild_build_id(
             next_token = response.get("nextToken")
             if not isinstance(next_token, str) or not next_token:
                 break
-        if sleep_seconds > 0:
-            time.sleep(sleep_seconds)
     return None
 
 
 def _parse_positive_timeout_seconds(raw: object) -> int:
     if isinstance(raw, bool):
-        raise EngineAckError("codebuild submission requires positive int timeout_seconds")
+        raise ValueError("codebuild submission requires positive int timeout_seconds")
     if isinstance(raw, int):
         value = raw
     elif isinstance(raw, str) and raw.isdigit():
         value = int(raw)
     else:
-        raise EngineAckError("codebuild submission requires positive int timeout_seconds")
+        raise ValueError("codebuild submission requires positive int timeout_seconds")
     if value <= 0:
-        raise EngineAckError("codebuild submission requires positive int timeout_seconds")
+        raise ValueError("codebuild submission requires positive int timeout_seconds")
     return value
 
 
@@ -177,7 +184,7 @@ def start_codebuild_execution(state_machine_arn: str, payload: dict) -> dict:
     """Start the engine CodeBuild state machine directly (mutation lanes only)."""
     trigger_id = str(payload.get("trigger_id") or "")
     if not trigger_id:
-        raise EngineAckError("codebuild submission requires trigger_id")
+        raise ValueError("codebuild submission requires trigger_id")
     sfn_input = _codebuild_sfn_input(payload)
     execution_name = trigger_id[:80] if trigger_id else uuid.uuid4().hex[:80]
     response = _stepfunctions_client().start_execution(
@@ -188,13 +195,8 @@ def start_codebuild_execution(state_machine_arn: str, payload: dict) -> dict:
     execution_arn = response.get("executionArn")
     if not execution_arn:
         raise EngineAckError("codebuild state machine start missing executionArn")
-    project_name = os.environ.get("ENGINE_CODEBUILD_PROJECT_NAME", "")
-    build_id = resolve_codebuild_build_id(project_name, trigger_id) if project_name else None
-    result: dict[str, str] = {
+    return {
         "status": "ok",
         "trigger_id": trigger_id,
         "engine_execution_arn": execution_arn,
     }
-    if build_id:
-        result["codebuild_build_id"] = build_id
-    return result

@@ -72,7 +72,7 @@ def test_a_missing_plan_file_is_named_without_the_output_of_the_step(monkeypatch
 
 @pytest.mark.parametrize("reason", [
     "execution failed", "engine execution failed", "nested execution failed", "infrastructure error",
-    "missing map outcome", "malformed child execution output", "inner execution returned invalid output",
+    "malformed child execution output", "inner execution returned invalid output",
     "step failed with exit code 1", "execution timed out at 3600 seconds", "sops_key_expired",
     "codebuild_timed_out_without_result", "credential expired before retry",
     f"done marker deadline exceeded for {_RUN}.d6f1589f8762.0", "malformed done marker step exit_code",

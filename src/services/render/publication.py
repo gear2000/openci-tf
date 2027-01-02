@@ -10,8 +10,6 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from botocore.exceptions import BotoCoreError, ClientError
-
 from src.core.logging import get_logger
 from src.domain.engine.artifact_paths import OPENCI_TF_PREFIX
 from src.platform.aws.run_registry.runs import (
@@ -20,7 +18,7 @@ from src.platform.aws.run_registry.runs import (
     mark_run_publication_delivered,
     put_run_publication_pending,
 )
-from src.platform.aws.s3 import get_object_bytes, put_text
+from src.platform.aws.s3 import get_object_bytes, put_text, s3_client
 
 logger = get_logger(__name__)
 
@@ -104,6 +102,53 @@ def save_publication_bundle(
         statuses_delivered=statuses_delivered,
     )
     return {"bundle_s3_uri": uri, "bundle_sha256": digest}
+
+
+def find_saved_publication(run_id: str, *, repo_name: str, commit_hash: str) -> dict[str, Any] | None:
+    """Return the bundle that this run already saved, or None when it is certain that there is none.
+
+    A save can lose its reply between the bundle and the registry pointer. Then the bundle is
+    checked and the pointer is written for it. Anything unreadable or contradictory raises.
+    """
+    pending = get_run_publication_pending(run_id)
+    if pending is not None:
+        if str(pending.get("commit_hash") or "").lower() != commit_hash.lower():
+            raise ValueError("saved publication belongs to another commit")
+        bundle = load_publication_bundle(pending)
+        _check_saved_bundle(bundle, run_id=run_id, commit_hash=commit_hash)
+        return bundle
+    bucket, key = os.environ["TMP_BUCKET_NAME"], publication_bundle_s3_key(repo_name, run_id)
+    if not _bundle_was_saved(bucket, key):
+        return None
+    raw = get_object_bytes(bucket, key, _MAX_BUNDLE_BYTES)
+    if raw is None:
+        raise ValueError("saved publication is listed but cannot be read")
+    bundle = json.loads(raw.decode("utf-8"))
+    _check_saved_bundle(bundle, run_id=run_id, commit_hash=commit_hash)
+    put_run_publication_pending(
+        run_id,
+        commit_hash=commit_hash,
+        bundle_s3_uri=f"s3://{bucket}/{key}",
+        bundle_sha256=_bundle_digest(raw),
+        statuses_delivered=True,
+    )
+    return bundle
+
+
+def _bundle_was_saved(bucket: str, key: str) -> bool:
+    """Ask the listing. A read of a missing object can answer "access denied", which proves nothing."""
+    found = s3_client().list_objects_v2(Bucket=bucket, Prefix=key).get("Contents", [])
+    return any(item["Key"] == key for item in found)
+
+
+def _check_saved_bundle(bundle: Any, *, run_id: str, commit_hash: str) -> None:
+    if not isinstance(bundle, dict) or bundle.get("version") != _PUBLICATION_BUNDLE_VERSION:
+        raise ValueError("unsupported publication bundle version")
+    snapshot = bundle.get("event_snapshot")
+    webhook = snapshot.get("webhook_info") if isinstance(snapshot, dict) else None
+    saved_commit = webhook.get("commit_hash") if isinstance(webhook, dict) else None
+    if bundle.get("delivery_run_id") != run_id or str(saved_commit or "").lower() != commit_hash.lower():
+        raise ValueError("saved publication belongs to another run")
 
 
 def load_publication_bundle(pending: dict[str, Any]) -> dict[str, Any]:
@@ -260,14 +305,16 @@ class GitHubDelivery:
 def deferred_render_handler_output(
     *,
     execution_failed: bool,
+    outcome_cause: str,
     error: str | None = None,
     blocked: bool | None = None,
 ) -> dict[str, Any]:
-    """Shape consumed by the orchestration worker when GitHub delivery is deferred."""
+    """The result of the work, for the states that start the comment delivery and end the run."""
     result: dict[str, Any] = {
         "pending_publication": True,
         "rendered": False,
         "execution_failed": execution_failed,
+        "outcome_cause": outcome_cause,
     }
     if execution_failed and isinstance(error, str) and error:
         result["error"] = error
@@ -338,17 +385,43 @@ def replay_delivery_steps(
     return folder_urls, mutation_comment_id
 
 
+def publication_already_delivered_for_pending(
+    pending: dict[str, Any], *, commit_hash: str
+) -> bool:
+    """True only when this bundle is marked delivered for the requested commit."""
+    if not pending.get("delivered_at"):
+        return False
+    return str(pending.get("commit_hash") or "").lower() == commit_hash.lower()
+
+
+def publication_pending_commit_mismatch(
+    pending: dict[str, Any], *, commit_hash: str
+) -> bool:
+    """True when a pending bundle exists for another commit and delivery must not post."""
+    if pending.get("delivered_at"):
+        return False
+    return str(pending.get("commit_hash") or "").lower() != commit_hash.lower()
+
+
 def publication_already_delivered(run_id: str, *, commit_hash: str) -> bool:
     pending = get_run_publication_pending(run_id)
     if not pending:
         return False
-    if pending.get("delivered_at"):
-        return True
-    return pending.get("commit_hash") != commit_hash.lower()
+    return publication_already_delivered_for_pending(pending, commit_hash=commit_hash)
+
+
+def publication_pending_head_mismatch(run_id: str, *, commit_hash: str) -> bool:
+    pending = get_run_publication_pending(run_id)
+    if not pending:
+        return False
+    return publication_pending_commit_mismatch(pending, commit_hash=commit_hash)
 
 
 def complete_publication_delivery(run_id: str, *, commit_hash: str) -> bool:
-    return mark_run_publication_delivered(run_id, commit_hash=commit_hash)
+    """Mark this bundle delivered. Also true when an earlier write did it and only its reply was lost."""
+    return mark_run_publication_delivered(run_id, commit_hash=commit_hash) or publication_already_delivered(
+        run_id, commit_hash=commit_hash
+    )
 
 
 def publication_checkpoint_credit_recorded(run_id: str, *, commit_hash: str) -> bool:

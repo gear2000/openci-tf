@@ -181,7 +181,12 @@ def _registry(monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, Any]], run: 
     monkeypatch.setattr(run_registry, "get_run_review_only", lambda _run: {})
     monkeypatch.setattr(run_registry, "get_run_busy_folder", lambda _run: {})
     monkeypatch.setattr(run_registry, "get_run", lambda _run: run or {})
-    monkeypatch.setattr(run_registry, "get_folder_submission", lambda *_: None)
+    for module in (run_registry, run_registry.folders):
+        monkeypatch.setattr(module, "get_folder_submission", lambda *_: None)
+        monkeypatch.setattr(
+            module, "get_folder_attempt",
+            lambda _run, folder, attempt: row if (row := by_folder.get(folder)) and row.get("attempt", 0) == attempt else None,
+        )
     monkeypatch.setattr(render, "_update_run_registry", lambda *_, **__: None)
 
 
@@ -862,8 +867,10 @@ def test_a_holder_that_ends_right_after_the_refusal_leaves_no_open_skip(
         refused.append(event["skipped"])
         # The rows of run A are its own, and it has none of run B.
         rows, flow.read_run.rows = flow.read_run.rows, {}
+        attempts, flow.read_run.attempts = flow.read_run.attempts, {}
         _finish("plan", _RUN, ("infra/a",))
         flow.read_run.rows = rows
+        flow.read_run.attempts = attempts
         flow.read_run.run["status"] = "running"
         return first_comment(event)
 

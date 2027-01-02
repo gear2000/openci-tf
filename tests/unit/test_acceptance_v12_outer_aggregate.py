@@ -30,9 +30,11 @@ from src.domain.engine.outer_map_state import (
 from src.domain.engine.plan_artifacts import expected_plan_artifact_uris
 from src.domain.engine.result import ExecutionResult, parse_result
 from src.domain.engine.summary import bounded_summary, build_outer_map_outcome
+from src.platform.aws.run_registry import FolderEvidence
 from src.services.orchestration import finalize_run
 from src.services.render import handler as render_handler
 from src.services.run_folder import collect, write_failure_manifest
+from tests.helpers.asl_reachability import render_read_outer_definition
 from tests.unit.manifest_fixtures import (
     committed_success_plan_manifest,
     complete_plan_object_mocks,
@@ -101,14 +103,8 @@ def test_rendered_catch_and_finalizer_transitions_discard_unbounded_envelopes():
             continue
         assert "ResultPath = null" in block, state_name
         assert 'ResultPath = "$.error"' not in block, state_name
-    iterator = source.split("Iterator = {", 1)[1].split("\n        }", 1)[0]
-    assert "normalize_folder_outcome = true" in iterator
-    assert '"state.$"' in iterator
-    assert "$.error.Cause" not in iterator
-    assert (
-        "ResultPath = null"
-        in source.split("FinalizeRun = {", 1)[1].split("\n      }", 1)[0]
-    )
+    assert "$.error.Cause" not in source
+    assert "ResultPath = null" in source.split("CloseRunAndUnlock = {", 1)[1].split("\n      }", 1)[0]
 
 
 def test_render_pr_and_finalize_catch_transitions_keep_post_map_state_bounded():
@@ -449,6 +445,10 @@ def test_render_pr_failure_still_reaches_finalize_run_for_lock_cleanup(monkeypat
         lambda _table, _run_id: release(_table, "org/repo", "infra/a", "e1") or 1,
     )
     monkeypatch.setattr(finalize_run, "get_folder_attempt", lambda *_args: None)
+    # The folder was never sent, so it has neither a submission nor a result.
+    monkeypatch.setattr(
+        finalize_run, "get_latest_folder_evidence", lambda _run, folder: FolderEvidence(folder, 0, None, None)
+    )
     monkeypatch.setattr(finalize_run, "put_folder_record", lambda **_kwargs: None)
     monkeypatch.setattr(
         finalize_run, "finalize_run_if_running", lambda *_args, **_kwargs: None
@@ -468,11 +468,6 @@ def test_render_pr_failure_still_reaches_finalize_run_for_lock_cleanup(monkeypat
 
 
 def test_normalize_config_error_delegates_bounded_shaping_to_consumer():
-    source = Path("infra/deploy/modules/openci_tf/step_function_outer_locals.tf").read_text(
-        encoding="utf-8"
-    )
-    block = source.split("NormalizeConfigError = {", 1)[1].split("\n      }", 1)[0]
-    assert 'Type     = "Task"' in block
-    assert "normalize_config_error = true" in block
-    assert '"state.$"              = "$"' in block
-    assert "$.error.Cause" not in block
+    step = render_read_outer_definition()["States"]["KeepConfigError"]
+    assert step["Type"] == "Task"
+    assert step["Parameters"] == {"normalize_config_error": True, "state.$": "$"}

@@ -20,14 +20,17 @@ from ._shared import (
     is_expired,
 )
 from .folders import (
+    FolderEvidence,
     get_folder_attempt,
     get_folder_record,
     get_folder_submission,
+    get_latest_folder_evidence,
     list_folder_records,
     put_folder_attempt,
     put_folder_record,
     put_folder_submission,
     record_folder_submission_notification,
+    record_lost_folder_result,
     set_folder_unmerged_apply,
 )
 from .queries import (
@@ -58,6 +61,7 @@ from .state_mutations import get_state_mutation, put_state_mutation
 
 __all__ = [
     "DEFAULT_RUN_HISTORY_RETENTION_DAYS",
+    "FolderEvidence",
     "IdempotencyConflictError",
     "RunRegistryError",
     "RunRegistryQueryError",
@@ -70,6 +74,7 @@ __all__ = [
     "get_folder_attempt",
     "get_folder_record",
     "get_folder_submission",
+    "get_latest_folder_evidence",
     "get_idempotency",
     "get_run",
     "get_run_busy_folder",
@@ -89,6 +94,7 @@ __all__ = [
     "put_run_review_only",
     "put_state_mutation",
     "record_folder_submission_notification",
+    "record_lost_folder_result",
     "set_folder_unmerged_apply",
     "set_run_deadline",
     "set_run_failure",

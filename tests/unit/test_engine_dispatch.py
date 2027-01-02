@@ -17,7 +17,6 @@ from src.domain.engine.result import parse_result
 from src.platform.aws import engine
 from tests.helpers.rendered_run_folder_asl import load_rendered_run_folder_definition
 
-
 def test_lost_init_response_sends_one_request(monkeypatch):
     session = boto3.Session("test", "test", region_name="us-east-1")
     monkeypatch.setattr(boto3, "client", session.client)
@@ -69,7 +68,7 @@ def test_read_init_throttle_reuses_upload_and_trigger_with_fresh_submission_time
 
 
 def test_repeated_read_init_throttles_stop_at_existing_lambda_retry_budget(init_client):
-    policy, = load_rendered_run_folder_definition("read")["States"]["ProbeDone"]["Retry"]
+    policy, = load_rendered_run_folder_definition("read")["States"]["LookForResult"]["Retry"]
     assert "Lambda.TooManyRequestsException" in policy["ErrorEquals"]
     init_client.invoke.side_effect = _throttle()
     with pytest.raises(ClientError, match="TooManyRequestsException"):
@@ -97,7 +96,7 @@ def test_read_init_throttle_cannot_dispatch_after_deadline(init_client):
 
 @pytest.mark.parametrize("failure", [
     _throttle(status=500), _throttle(code="ServiceException", status=503),
-    _throttle(code="ThrottlingException"), _throttle(retries=1),
+    _throttle(retries=1),
     ReadTimeoutError(endpoint_url="https://example.invalid"),
     ConnectionClosedError(endpoint_url="https://example.invalid"),
     {"FunctionError": "Unhandled", "Payload": io.BytesIO(b'{"status":"ok","trigger_id":"run"}')},
@@ -106,7 +105,14 @@ def test_read_init_throttle_cannot_dispatch_after_deadline(init_client):
 ])
 def test_throttle_then_uncertain_or_handler_failure_stops_dispatch(init_client, failure):
     init_client.invoke.side_effect = [_throttle(), failure]
-    with pytest.raises(type(failure) if isinstance(failure, Exception) else EngineAckError):
+    with pytest.raises(EngineAckError, match="^engine submission outcome unknown$"):
+        _dispatch()
+    assert init_client.invoke.call_count == 2
+
+
+def test_throttle_then_another_refusal_keeps_the_error_of_the_service(init_client):
+    init_client.invoke.side_effect = [_throttle(), _throttle(code="ThrottlingException")]
+    with pytest.raises(ClientError, match="ThrottlingException"):
         _dispatch()
     assert init_client.invoke.call_count == 2
 

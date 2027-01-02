@@ -197,8 +197,9 @@ def test_prepare_rejects_oversize_payload_before_adapters():
     adapter.assert_not_called()
 
 
-def test_poll_done_deadline_returns_expired_without_s3_read(monkeypatch):
-    read = Mock()
+def test_poll_done_deadline_returns_expired_after_one_s3_read(monkeypatch):
+    monkeypatch.setenv("DONE_BUCKET_NAME", "done")
+    read = Mock(return_value=(None, None))
     monkeypatch.setattr(poll_done, "get_bounded_json_with_meta", read)
     result = poll_done.handler(
         {
@@ -212,7 +213,7 @@ def test_poll_done_deadline_returns_expired_without_s3_read(monkeypatch):
         object(),
     )
     assert result["probe_status"] == "expired"
-    read.assert_not_called()
+    read.assert_called_once()
 
 
 def _valid_step(**overrides: object) -> dict:
@@ -407,28 +408,28 @@ def test_codebuild_fallback_is_terminal_failure():
 
 
 def test_rendered_collect_does_not_reference_missing_plan_metadata_uri():
-    collect = _rendered_state_machine()["Collect"]
+    collect = _rendered_state_machine()["SaveFolderEvidence"]
     assert "plan_metadata_uri.$" not in collect["Parameters"]
     assert collect["Parameters"]["pointers.$"] == "$.probe.pointers"
 
 
 def test_rendered_probe_receives_full_execution_context():
-    probe = _rendered_state_machine()["ProbeDone"]
+    probe = _rendered_state_machine()["LookForResult"]
     assert "Parameters" not in probe
     assert probe["ResultPath"] == "$.probe"
-    assert probe["Next"] == "RouteProbeOutcome"
+    assert probe["Next"] == "WhatHappened"
 
 
 def test_rendered_retry_task_preserves_full_lane_envelope():
     for lane in ("read", "apply", "destroy"):
-        retry = _rendered_state_machine(lane)["BookkeepCredentialRetry"]
+        retry = _rendered_state_machine(lane)["RecordRetry"]
         assert retry["Parameters"]["event.$"] == "$"
         assert retry["ResultPath"] == "$"
-        assert retry["Next"] == "PrepareAndSubmit"
+        assert retry["Next"] == "SubmitJob"
 
 
 def test_retry_choice_allows_only_attempt_zero_credential_expiry():
-    choices = _rendered_state_machine()["RouteProbeOutcome"]["Choices"]
+    choices = _rendered_state_machine()["WhatHappened"]["Choices"]
     probe_retry = next(
         rule
         for rule in choices
@@ -453,12 +454,12 @@ def test_retry_choice_allows_only_attempt_zero_credential_expiry():
         and item.get("NumericLessThan") == 1
         for item in predicates
     )
-    assert probe_retry["Next"] == "BookkeepCredentialRetry"
+    assert probe_retry["Next"] == "RecordRetry"
 
 
 def test_state_machine_follows_rendered_retry_transitions(monkeypatch, tmp_path):
     states = _rendered_state_machine()
-    retry_choice = states["RouteProbeOutcome"]
+    retry_choice = states["WhatHappened"]
     retry_next = next(
         rule
         for rule in retry_choice["Choices"]
@@ -596,9 +597,9 @@ def test_state_machine_follows_rendered_retry_transitions(monkeypatch, tmp_path)
     first_plan_metadata_uri = state["result"]["plan_metadata_uri"]
     state["result"] = poll_done.handler(poll_input, object())
     assert state["result"]["credential_expired"] and not state["result"]["succeeded"]
-    assert _state_next(states["ProbeDone"]) == "RouteProbeOutcome"
-    assert follow_retry(state["result"]) == "BookkeepCredentialRetry"
-    assert _state_next(states["BookkeepCredentialRetry"]) == "PrepareAndSubmit"
+    assert _state_next(states["LookForResult"]) == "WhatHappened"
+    assert follow_retry(state["result"]) == "RecordRetry"
+    assert _state_next(states["RecordRetry"]) == "SubmitJob"
     retry_state = {
         key: state[key]
         for key in (
@@ -1150,7 +1151,7 @@ def test_collect_rejects_complete_child_output_over_budget():
 
 
 def test_collect_passes_credential_expiry_from_poll_shape_to_renderer(monkeypatch):
-    collect_parameters = _rendered_state_machine()["Collect"]["Parameters"]
+    collect_parameters = _rendered_state_machine()["SaveFolderEvidence"]["Parameters"]
     assert collect_parameters["credential_expired.$"] == "$.probe.credential_expired"
     monkeypatch.setenv("TMP_BUCKET_NAME", "tmp")
     monkeypatch.setenv("DONE_BUCKET_NAME", "done")
@@ -1191,15 +1192,15 @@ def test_collect_passes_credential_expiry_from_poll_shape_to_renderer(monkeypatc
 
 def test_rendered_failure_paths_route_to_write_failure_manifest():
     states = _rendered_state_machine()
-    assert states["ValidateAction"]["Default"] == "WriteFailureManifest"
-    assert states["RouteProbeOutcome"]["Default"] == "WriteFailureManifest"
-    for task_name in ("PrepareAndSubmit", "ProbeDone", "Collect"):
+    assert states["CheckAction"]["Default"] == "RecordWhyFolderStopped"
+    assert states["WhatHappened"]["Default"] == "RecordWhyFolderStopped"
+    for task_name in ("SubmitJob", "LookForResult", "SaveFolderEvidence"):
         assert any(
-            catcher["Next"] == "WriteFailureManifest"
+            catcher["Next"] == "RecordWhyFolderStopped"
             for catcher in states[task_name]["Catch"]
         )
-    assert _state_next(states["WriteFailureManifest"]) == "FolderExecutionFailed"
-    assert states["FolderExecutionFailed"]["Type"] == "Fail"
+    assert _state_next(states["RecordWhyFolderStopped"]) == "FolderStopped"
+    assert states["FolderStopped"]["Type"] == "Fail"
 
 
 def test_write_failure_manifest_persists_registry_and_returns_bounded_summary(

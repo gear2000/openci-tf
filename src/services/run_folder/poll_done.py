@@ -3,6 +3,7 @@
 """Single-shot done-marker probe for the explicit Step Functions poll loop."""
 from __future__ import annotations
 
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from botocore.exceptions import ClientError, ConnectionError, HTTPClientError
 from src.core.logging import get_logger
 from src.core.errors import (
     DoneMarkerTooLargeError,
+    DoneMarkerUnavailableError,
     MalformedResultError,
     TriggerMismatchError,
 )
@@ -23,19 +25,20 @@ from src.domain.deadlines import deadline_epoch
 from src.domain.engine.artifact_limits import MAX_DONE_MARKER_BYTES
 from src.core.mutation_execution_target import normalize_mutation_execution_target
 from src.domain.engine.result import (
+    ExecutionResult,
     bound_poll_done_payload,
     bound_step_metadata,
     has_credential_expiry_signature,
     parse_result,
 )
 from src.domain.engine.step_terminal import structured_step_failure
-from src.platform.aws import engine
 from src.platform.aws.s3 import ObjectTooLargeError, get_bounded_json_with_meta
 
 logger = get_logger(__name__)
 
 _CLOCK_SKEW = timedelta(seconds=5)
 _WAKE_ROW_MARGIN_SECONDS = 300
+_WRITTEN_LATE = "marker_written_after_deadline"
 
 
 @dataclass(frozen=True)
@@ -133,20 +136,15 @@ def _load_done_marker(bucket: str, key: str) -> tuple[dict | None, dict | None]:
         raise MalformedResultError(str(error)) from error
 
 
-def _resolve_codebuild_build_id(exec_id: str, existing: str | None) -> str | None:
-    if existing is not None:
-        return existing
-    project_name = os.environ.get("ENGINE_CODEBUILD_PROJECT_NAME", "")
-    if not project_name:
-        return None
-    return engine.resolve_codebuild_build_id(project_name, exec_id, max_attempts=1)
-
-
 def _pending(probe: ProbeInput, *, reason: str, codebuild_build_id: str | None) -> dict[str, Any]:
     poll_seconds = probe.poll_seconds
-    if poll_seconds > DEFAULT_POLL_SECONDS and time.time() + poll_seconds >= probe.deadline_at:
+    remaining = probe.deadline_at - time.time()
+    if poll_seconds > DEFAULT_POLL_SECONDS and poll_seconds >= remaining:
         # A long wait would end after the deadline, where the default may still fit.
         poll_seconds = DEFAULT_POLL_SECONDS
+    if poll_seconds > remaining:
+        # Only the last look remains. It sees everything that was written in time.
+        poll_seconds = max(1, math.ceil(remaining))
     payload: dict[str, Any] = {
         "probe_status": "pending",
         "exec_id": probe.exec_id,
@@ -163,26 +161,22 @@ def _pending(probe: ProbeInput, *, reason: str, codebuild_build_id: str | None) 
 
 
 def _expired(probe: ProbeInput) -> dict[str, Any]:
+    reason = f"done marker deadline exceeded for {probe.exec_id}"
     return {
         "probe_status": "expired",
         "exec_id": probe.exec_id,
         "attempt": probe.attempt,
         "submitted_at": probe.submitted_at,
         "credential_expired": False,
-        "failure_reason": f"done marker deadline exceeded for {probe.exec_id}",
+        "failure_reason": reason,
+        # The failure writer reads this like a caught error. The command may have changed
+        # resources or may still run, so an apply or destroy is unknown and not failed.
+        "error": {"Error": DoneMarkerUnavailableError.__name__, "Cause": reason},
     }
 
 
-def handler(event: dict[str, Any], _context: object) -> dict[str, Any]:
-    """Perform one S3 observation; never sleep or loop inside Lambda."""
-    probe = ProbeInput.from_event(event)
-    logger.info("poll_done handler invoked", extra={"exec_id": probe.exec_id, "attempt": probe.attempt})
-    if time.time() >= probe.deadline_at:
-        return _expired(probe)
-
-    codebuild_build_id = None
-    if probe.execution_target == "codebuild":
-        codebuild_build_id = _resolve_codebuild_build_id(probe.exec_id, probe.codebuild_build_id)
+def _observe(probe: ProbeInput) -> tuple[ExecutionResult | None, str]:
+    """Look once for the result of this execution. Without one, say why."""
     try:
         marker, meta = _load_done_marker(
             os.environ["DONE_BUCKET_NAME"], f"{probe.exec_id}/done"
@@ -190,37 +184,54 @@ def handler(event: dict[str, Any], _context: object) -> dict[str, Any]:
     except ClientError as error:
         if has_credential_expiry_signature(str(error)):
             # Only the observer lost access. The accepted execution may still finish.
-            return _pending(probe, reason="observer_credentials_expired", codebuild_build_id=codebuild_build_id)
-        raise
+            return None, "observer_credentials_expired"
+        if error.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) >= 500:
+            return None, "marker_unreachable"
+        raise DoneMarkerUnavailableError(f"done marker not readable: {error}") from error
     except (ConnectionError, HTTPClientError):
-        return _pending(probe, reason="marker_unreachable", codebuild_build_id=codebuild_build_id)
-
+        return None, "marker_unreachable"
     if marker is None or meta is None:
-        return _pending(probe, reason="marker_absent", codebuild_build_id=codebuild_build_id)
+        return None, "marker_absent"
 
-    current_version_id = _optional_string(meta.get("version_id"))
-    last_modified = meta["last_modified"]
-    if _is_stale_marker(
-        last_modified=last_modified,
-        submitted_at=probe.submitted_at,
-        baseline_version_id=probe.baseline_version_id,
-        current_version_id=current_version_id,
-    ):
-        return _pending(
-            probe,
-            reason=_stale_note(
-                last_modified=last_modified,
-                submitted_at=probe.submitted_at,
-                baseline_version_id=probe.baseline_version_id,
-                current_version_id=current_version_id,
-            ),
-            codebuild_build_id=codebuild_build_id,
-        )
-
+    freshness = {
+        "last_modified": meta["last_modified"],
+        "submitted_at": probe.submitted_at,
+        "baseline_version_id": probe.baseline_version_id,
+        "current_version_id": _optional_string(meta.get("version_id")),
+    }
+    if _is_stale_marker(**freshness):
+        return None, _stale_note(**freshness)
     try:
         result = parse_result(marker, probe.exec_id)
     except TriggerMismatchError:
-        return _pending(probe, reason="trigger_mismatch", codebuild_build_id=codebuild_build_id)
+        return None, "trigger_mismatch"
+    if _aware_utc(meta["last_modified"]).timestamp() > probe.deadline_at:
+        return None, _WRITTEN_LATE
+    return result, ""
+
+
+def handler(event: dict[str, Any], _context: object) -> dict[str, Any]:
+    """Perform one S3 observation; never sleep or loop inside Lambda.
+
+    The storage time of the marker decides whether the result came in time, not the time
+    of this look. So the look at or after the deadline is the last one and still counts.
+    """
+    probe = ProbeInput.from_event(event)
+    logger.info("poll_done handler invoked", extra={"exec_id": probe.exec_id, "attempt": probe.attempt})
+    last_look = time.time() >= probe.deadline_at
+    try:
+        result, reason = _observe(probe)
+    except (DoneMarkerTooLargeError, DoneMarkerUnavailableError, MalformedResultError) as error:
+        if not last_look:
+            raise
+        result, reason = None, type(error).__name__
+    if result is None and (last_look or reason == _WRITTEN_LATE):
+        logger.warning("no result in time: %s", reason, extra={"trigger_id": probe.exec_id})
+        return _expired(probe)
+
+    codebuild_build_id = probe.codebuild_build_id if probe.execution_target == "codebuild" else None
+    if result is None:
+        return _pending(probe, reason=reason, codebuild_build_id=codebuild_build_id)
 
     pointers = {"done": f"s3://{os.environ['DONE_BUCKET_NAME']}/{probe.exec_id}/done"}
     if probe.plan_metadata_uri is not None:

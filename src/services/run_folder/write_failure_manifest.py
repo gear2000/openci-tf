@@ -18,6 +18,7 @@ from src.domain.engine.manifest import (
     validate_manifest_binding,
     validate_manifest_schema,
 )
+from src.domain.engine.operation_outcome import incomplete_evidence
 from src.domain.engine.result import ExecutionResult
 from src.domain.engine.run_artifact_layout import (
     RunArtifactLayout,
@@ -89,11 +90,22 @@ def _nested_payloads(event: dict) -> list[dict]:
     return payloads
 
 
+def _probed_status(event: dict) -> str | None:
+    """Return ``complete`` or ``terminal`` when the probe read a result and the evidence step stopped."""
+    probe = event.get("probe")
+    status = probe.get("probe_status") if isinstance(probe, dict) else None
+    return status if status in {"complete", "terminal"} else None
+
+
 def _failure_reason(event: dict) -> str:
     raw_reason: str = "execution failed"
     found = False
     step_failure: dict[str, object] | None = None
-    for payload in _nested_payloads(event):
+    payloads = _nested_payloads(event)
+    if _probed_status(event) == "terminal":
+        # The command stopped first. What stopped the evidence step came after it.
+        payloads = [event["probe"], *payloads]
+    for payload in payloads:
         if step_failure is None and isinstance(payload.get("step_failure"), dict):
             step_failure = payload["step_failure"]
         for key in ("failure_reason", "error"):
@@ -131,16 +143,34 @@ def _failure_reason(event: dict) -> str:
                 f"action {action} not allowed in {lane} lane; "
                 f"allowed actions: {', '.join(sorted(allowed_actions))}"
             )
+    if _probed_status(event) == "complete":
+        return incomplete_evidence(raw_reason)
     bounded = redact_and_bound_terminal_evidence(raw_reason)
     if not isinstance(bounded, str):
         raise TypeError("failure manifest reason must be a string")
     return bounded
 
 
+def _accepted_result(event: dict) -> dict | None:
+    """Return the answer of the send step when the engine has the job of this attempt."""
+    result = event.get("result")
+    if (
+        isinstance(result, dict)
+        and result.get("submission_status") == "accepted"
+        and result.get("attempt") == _attempt(event)
+    ):
+        return result
+    return None
+
+
 def _terminal_registry_outcome(
     event: dict, *, failure_reason: str, credential_expired: bool, action: str
 ) -> tuple[str, dict[str, object]]:
     read_actions = _ALLOWED_ACTIONS_BY_LANE["read"]
+    if action not in read_actions and (_probed_status(event) is not None or _accepted_result(event) is not None):
+        # The engine has the job, and an error of a later step says nothing about its command.
+        # A failed script can have lost only its uploads. Just Collect can read which one it was.
+        return "unknown", {"status": "unknown", "error": failure_reason}
     for payload in _nested_payloads(event):
         error = payload.get("error")
         if isinstance(error, dict):
@@ -335,13 +365,7 @@ def build_failure(event: dict, execution_started_at: object | None) -> FailureRe
     attempt = _attempt(event)
     # A retry carries the previous timestamp as a fallback for preparation
     # failures. Once accepted, use the actual submission for both ID and time.
-    execution = event.get("result")
-    if not (
-        isinstance(execution, dict)
-        and execution.get("submission_status") == "accepted"
-        and execution.get("attempt") == attempt
-    ):
-        execution = event
+    execution = _accepted_result(event) or event
     exec_id = _execution_id(execution)
     failure_reason = _failure_reason(event)
     generated_at_source = _parse_submitted_at(execution, execution_started_at)

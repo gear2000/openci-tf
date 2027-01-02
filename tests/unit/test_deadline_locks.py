@@ -88,7 +88,11 @@ def test_engine_submission_precheck_runs_after_upload_before_submit() -> None:
     ]
 
 
-def test_submission_and_poll_refuse_an_expired_absolute_deadline() -> None:
+def test_submission_and_poll_refuse_an_expired_absolute_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DONE_BUCKET_NAME", "done")
+    monkeypatch.setattr(poll_done, "get_bounded_json_with_meta", lambda *_args: (None, None))
     event = {
         "action": "plan",
         "attempt": 0,
@@ -112,10 +116,10 @@ def test_deadline_is_plumbed_through_each_physical_lane_consumer() -> None:
     read_outer = (module / "step_function_outer_locals.tf").read_text(encoding="utf-8")
     mutation_outers = (module / "step_function_mutation_outer.tf").read_text(encoding="utf-8")
     assert read_outer.count('"deadline_at.$"') >= 2
-    assert mutation_outers.count('"deadline_at.$"') >= 2
+    assert mutation_outers.count('"deadline_at.$"') == 1
 
     states = load_rendered_run_folder_definition()["States"]
-    assert "ProbeDone" in states and "WaitBeforeProbe" in states
+    assert "LookForResult" in states and "WaitBeforeChecking" in states
     for name, state in states.items():
         parameters = state.get("Parameters")
         if isinstance(parameters, dict) and "run_id.$" in parameters:

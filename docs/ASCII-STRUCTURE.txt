@@ -23,7 +23,7 @@ Names below use the default hub project name `openci-tf`. A custom
 | `tf destroy confirm <token>`  | `destroy`       | `openci-tf-destroy` |
 
 After registry rows and rendered comment bodies are ready, read and
-intent-request outers call `StartGithubDelivery`, which starts
+intent-request outers call `StartCommentDelivery`, which starts
 `openci-tf-github-pr` with `publish_pending_github_pr`. That machine retries
 GitHub delivery from durable registry state without re-running folders.
 Confirmed apply and destroy outers use the same deferred delivery path.
@@ -45,30 +45,33 @@ HUB ACCOUNT (where openci-tf is installed)
 ├── Step Function: openci-tf-report               ◄── READ (report)
 │   │   Each read outer machine:
 │   │
-│   ├── ValidateAndResolve ─ per-folder locks ─ RunFolders (Map)
+│   ├── ResolveFoldersAndLock ─ per-folder locks ─ RunFoldersTogether (Map)
 │   │       └── inner SFN: openci-tf-run-folder
 │   │            ├── temporary credentials via *** openci-tf-executor-readonly ***
 │   │            └── engine in LAMBDA (or CodeBuild when folder config requests it)
 │   │
-│   ├── RenderPR with defer_github_publication (registry + bodies, not live GitHub yet)
-│   ├── FinalizeRun on hard pipeline failure
-│   └── StartGithubDelivery ─► openci-tf-github-pr (retries publish_pending_github_pr)
+│   ├── SaveResultAndUnlock (registry + comment bodies, not live GitHub yet)
+│   ├── RecordStoppedRun when the run stops early (finished folders keep their result)
+│   ├── RecoverSavedResult, then CloseRunAndUnlock, when a save gives no answer
+│   ├── StartCommentDelivery ─► openci-tf-github-pr (retries publish_pending_github_pr)
+│   └── DecideRunOutcome ─ Done, Blocked or RunFailed (the work decides, not the comment)
 │
 ├── Step Function: openci-tf-apply-request        ◄── APPLY INTENT
 ├── Step Function: openci-tf-destroy-request      ◄── DESTROY INTENT
-│   │   CreateIntent gate checks, then deferred RenderPR + github-pr delivery
+│   │   AskForApproval runs the gate checks. Nothing is changed in an account
 │
 ├── Step Function: openci-tf-apply                ◄── APPLY CONFIRM
 │   │   verb: apply ONLY — started only by confirm-token flow
 │   │
-│   ├── VerifyIntent (token · head SHA · pinned plan)
-│   ├── Step Functions Wait (apply grace; stop outer execution to abort before CodeBuild)
-│   ├── RunFolders sequential (MaxConcurrency=1, fail-fast)
-│   │       └── inner SFN: openci-tf-run-folder-apply
-│   │            ├── *** openci-tf-executor-poweruser *** (missing role ⇒ fail loud)
-│   │            └── CODEBUILD ONLY: verify pinned `tf/plan.tfplan`, show, apply
+│   ├── ConfirmApproval (token · head SHA · pinned plan)
+│   ├── ApplyFoldersInOrder (one folder at a time, the first unconfirmed one stops the rest)
+│   │       ├── TimeToCancel (apply grace; stop outer execution to abort before CodeBuild)
+│   │       ├── ApplyFolder ─► inner SFN: openci-tf-run-folder-apply
+│   │       │    ├── *** openci-tf-executor-poweruser *** (missing role ⇒ fail loud)
+│   │       │    └── CODEBUILD ONLY: verify pinned `tf/plan.tfplan`, show, apply
+│   │       └── KeepFolderResult (checks the returned result against the saved record)
 │   │
-│   └── RenderPR + github-pr delivery (terminal progress/result comment)
+│   └── SaveResultAndUnlock + github-pr delivery (terminal progress/result comment)
 │
 └── Step Function: openci-tf-destroy              ◄── DESTROY CONFIRM
     │   Same shape as apply, inner openci-tf-run-folder-destroy, pinned

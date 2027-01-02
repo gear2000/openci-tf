@@ -196,7 +196,7 @@ def test_a_head_that_github_never_confirms_fails_visibly(
 
     assert flow.pull_request("synchronize")[1]["message"] == "Accepted"
 
-    assert flow.run_execution(definition) == "PipelineFailed"
+    assert flow.run_execution(definition) == "RunFailed"
     assert flow.planned_folders() == []
     assert flow.read_run.locks == {}
     [body] = flow.github.bodies("pat-owner")

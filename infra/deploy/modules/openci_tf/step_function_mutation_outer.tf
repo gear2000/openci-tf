@@ -1,6 +1,28 @@
 # SPDX-FileCopyrightText: 2026 Config0, Inc.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 locals {
+  # Apply and destroy share one graph. Their names, folder workflows, roles and log groups stay apart.
+  mutation_outer_lanes = {
+    apply = {
+      check_action     = "IsThisAnApply"
+      folder_loop      = "ApplyFoldersInOrder"
+      folder_task      = "ApplyFolder"
+      confirm_stage    = "ConfirmApplyIntent"
+      folder_workflow  = var.run_folder_apply_state_machine_arn
+      wrong_action     = "This workflow runs a confirmed apply only. Nothing was started."
+      approval_refused = "The apply was refused. The run has the recorded reason. Nothing was changed."
+    }
+    destroy = {
+      check_action     = "IsThisADestroy"
+      folder_loop      = "DestroyFoldersInOrder"
+      folder_task      = "DestroyFolder"
+      confirm_stage    = "ConfirmDestroyIntent"
+      folder_workflow  = var.run_folder_destroy_state_machine_arn
+      wrong_action     = "This workflow runs a confirmed destroy only. Nothing was started."
+      approval_refused = "The destroy was refused. The run has the recorded reason. Nothing was changed."
+    }
+  }
+
   mutation_outer_render_pr_parameters = merge(
     local.outer_render_pr_parameters,
     {
@@ -11,79 +33,240 @@ locals {
     },
   )
 
-  mutation_outer_shared_terminal_states = merge(
-    {
-      for key, value in local.outer_github_delivery_terminal_states :
-      key => value if !contains(["RenderPR", "RenderPipelineFailure"], key)
-    },
-    {
-      RenderPR = {
-        Type       = "Task"
-        Resource   = local.lambda_arns["render-pr"]
-        Parameters = local.mutation_outer_render_pr_parameters
-        ResultPath = "$.render_flags"
-        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.render_error", Next = "FailRenderPR" }]
-        Next       = "RouteAfterRender"
+  # A lost result of an apply or destroy is also told on the pull request.
+  mutation_outer_ending_states = merge(local.outer_ending_states, {
+    SaveResultAndUnlock = merge(local.save_result_states.SaveResultAndUnlock, {
+      Parameters = local.mutation_outer_render_pr_parameters
+    })
+    NoteSaveFailed = local.save_result_states.NoteSaveFailed
+    WasResultSaved = {
+      Type = "Choice"
+      Choices = [
+        local.result_was_saved_choice,
+        { Variable = "$.render_flags.recovery", StringEquals = "absent", Next = "WarnResultNotSaved" },
+      ]
+      Default = "CloseRunAndUnlock"
+    }
+    WarnResultNotSaved = {
+      Type     = "Task"
+      Resource = local.lambda_arns["render-pr"]
+      Parameters = {
+        record_stopped_run = true
+        "state.$"          = "$"
+        "execution_arn.$"  = "$$.Execution.Id"
       }
-    },
-    {
-      FailRenderPR = {
-        Type       = "Pass"
-        Result     = { failed_step = "RenderPR" }
-        ResultPath = "$.pipeline_failure"
-        Next       = "RenderPRFailureComment"
-      }
-      RenderPRFailureComment = {
-        Type     = "Task"
-        Resource = local.lambda_arns["render-pr"]
-        Parameters = {
-          "pipeline_failure.$"       = "$.pipeline_failure"
-          "webhook_info.$"           = "$.webhook_info"
-          "settings.$"               = "$.settings"
-          "action.$"                 = "$.action"
-          "run_id.$"                 = "$.run_id"
-          "notification_target.$"    = "$.notification_target"
-          "folders.$"                = "$.folders"
-          "all_flag.$"               = "$.all_flag"
-          "affected_flag.$"          = "$.affected_flag"
-          "requested_comment_id.$"   = "$.requested_comment_id"
-          "requested_comment_body.$" = "$.requested_comment_body"
-          "intent_comment_id.$"      = "$.intent_comment_id"
-          "consumed_confirm_token.$" = "$.consumed_confirm_token"
-          "confirm_token.$"          = "$.confirm_token"
-          "execution_arn.$"          = "$$.Execution.Id"
+      ResultPath = null
+      Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "CloseRunAndUnlock" }]
+      Next       = "CloseRunAndUnlock"
+    }
+  })
+
+  mutation_outer_definitions = {
+    for action, lane in local.mutation_outer_lanes : action => {
+      StartAt = lane.check_action
+      States = merge(local.mutation_outer_ending_states, {
+        (lane.check_action) = {
+          Type = "Choice"
+          Choices = [{
+            And = [
+              { Variable = "$.intent_confirm", IsPresent = true },
+              { Variable = "$.intent_confirm", BooleanEquals = true },
+              { Variable = "$.action", IsPresent = true },
+              { Variable = "$.action", StringEquals = action },
+            ]
+            Next = "ConfirmApproval"
+          }]
+          Default = "NoteWrongAction"
         }
-        ResultPath = null
-        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FinalizeAfterRenderFailure" }]
-        Next       = "FinalizeAfterRenderFailure"
-      }
-      RenderPipelineFailure = {
-        Type     = "Task"
-        Resource = local.lambda_arns["render-pr"]
-        Parameters = {
-          defer_github_publication   = true
-          "pipeline_failure.$"       = "$.pipeline_failure"
-          "webhook_info.$"           = "$.webhook_info"
-          "settings.$"               = "$.settings"
-          "action.$"                 = "$.action"
-          "run_id.$"                 = "$.run_id"
-          "notification_target.$"    = "$.notification_target"
-          "folders.$"                = "$.folders"
-          "all_flag.$"               = "$.all_flag"
-          "affected_flag.$"          = "$.affected_flag"
-          "requested_comment_id.$"   = "$.requested_comment_id"
-          "requested_comment_body.$" = "$.requested_comment_body"
-          "intent_comment_id.$"      = "$.intent_comment_id"
-          "consumed_confirm_token.$" = "$.consumed_confirm_token"
-          "confirm_token.$"          = "$.confirm_token"
-          "execution_arn.$"          = "$$.Execution.Id"
+        ConfirmApproval = {
+          Type     = "Task"
+          Comment  = "Uses the approval once and checks that its plan is still the one to run."
+          Resource = local.lambda_arns["intent-confirm"]
+          Catch    = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "NoteConfirmFailed" }]
+          Next     = "WasApprovalAccepted"
         }
-        ResultPath = "$.render_flags"
-        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FinalizeRun" }]
-        Next       = "RouteAfterRender"
-      }
-    },
-  )
+        WasApprovalAccepted = {
+          Type = "Choice"
+          Choices = [
+            {
+              And = [
+                { Variable = "$.intent_failed", IsPresent = true },
+                { Variable = "$.intent_failed", BooleanEquals = true },
+              ]
+              Next = "ApprovalRefused"
+            },
+            {
+              And = [
+                { Variable = "$.intent_confirmed", IsPresent = true },
+                { Variable = "$.intent_confirmed", BooleanEquals = true },
+              ]
+              Next = "ResolveFoldersAndLock"
+            },
+          ]
+          Default = "NoteConfirmFailed"
+        }
+        ApprovalRefused       = { Type = "Fail", Error = "IntentFailed", Cause = lane.approval_refused }
+        ResolveFoldersAndLock = local.resolve_folders_state
+        KeepConfigError       = local.keep_config_error_state
+        NoteResolveFailed     = local.note_resolve_failed_state
+        ShowProgressComment = {
+          Type     = "Task"
+          Comment  = "Shows the folders on the pull request. The run goes on when this fails."
+          Resource = local.lambda_arns["render-pr"]
+          Parameters = {
+            placeholder                = true
+            "webhook_info.$"           = "$.webhook_info"
+            "settings.$"               = "$.settings"
+            "action.$"                 = "$.action"
+            "run_id.$"                 = "$.run_id"
+            "notification_target.$"    = "$.notification_target"
+            "map_items.$"              = "$.map_items"
+            "skipped.$"                = "$.skipped"
+            "folders.$"                = "$.folders"
+            "all_flag.$"               = "$.all_flag"
+            "affected_flag.$"          = "$.affected_flag"
+            "requested_comment_id.$"   = "$.requested_comment_id"
+            "requested_comment_body.$" = "$.requested_comment_body"
+            "intent_comment_id.$"      = "$.intent_comment_id"
+            "consumed_confirm_token.$" = "$.consumed_confirm_token"
+            "execution_arn.$"          = "$$.Execution.Id"
+            outcomes                   = []
+          }
+          ResultPath = null
+          Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = lane.folder_loop }]
+          Next       = lane.folder_loop
+        }
+        (lane.folder_loop) = {
+          Type           = "Map"
+          Comment        = "Runs one folder at a time. The first folder without a confirmed success stops the rest."
+          ItemsPath      = "$.map_items"
+          MaxConcurrency = 1
+          ResultPath     = "$.outcomes"
+          ItemSelector = {
+            "run_id.$"                     = "$$.Map.Item.Value.run_id"
+            "folder.$"                     = "$$.Map.Item.Value.folder"
+            "account_id.$"                 = "$$.Map.Item.Value.account_id"
+            "account_binding.$"            = "$$.Map.Item.Value.b"
+            "action.$"                     = "$$.Map.Item.Value.action"
+            "attempt.$"                    = "$$.Map.Item.Value.attempt"
+            "budget.$"                     = "$$.Map.Item.Value.budget"
+            "deadline_at.$"                = "$$.Map.Item.Value.deadline_at"
+            "step_index.$"                 = "$.step_index"
+            "pipeline_plan_focus.$"        = "$$.Map.Item.Value.pipeline_plan_focus"
+            "folder_config.$"              = "$$.Map.Item.Value.c"
+            "execution_id.$"               = "$$.Map.Item.Value.e"
+            "folder_pin.$"                 = "$$.Map.Item.Value.folder_pin"
+            "source_plan_run_id.$"         = "$$.Map.Item.Value.source_plan_run_id"
+            "grace_seconds.$"              = "$$.Map.Item.Value.grace_seconds"
+            "command_context.$"            = "$$.Map.Item.Value.command_context"
+            "run_folders.$"                = "$.folders"
+            "upstream_urls.$"              = "$.map_shared.upstream_urls"
+            "repo_name.$"                  = "$.map_shared.repo_name"
+            "git_url.$"                    = "$.map_shared.git_url"
+            "commit_hash.$"                = "$.map_shared.commit_hash"
+            "ssm_openci_tf_github_token.$" = "$.map_shared.ssm_openci_tf_github_token"
+            "ssm_infracost_api_key.$"      = "$.map_shared.ssm_infracost_api_key"
+            "rules_commit.$"               = "$.map_shared.rules_commit"
+            "rules_tree.$"                 = "$.map_shared.rules_tree"
+          }
+          Catch = [
+            { ErrorEquals = ["FolderExecutionFailed", "FolderResultNotConfirmed"], ResultPath = "$.pipeline_failure", Next = "NoteWhichFolderStopped" },
+            { ErrorEquals = ["States.ALL"], ResultPath = null, Next = "NoteFoldersFailed" },
+          ]
+          Iterator = {
+            StartAt = "TimeToCancel"
+            States = {
+              TimeToCancel = {
+                Type        = "Wait"
+                Comment     = "Nothing of this folder has started. Stop the run here to keep it that way."
+                SecondsPath = "$.grace_seconds"
+                Next        = lane.folder_task
+              }
+              (lane.folder_task) = {
+                Type       = "Task"
+                Comment    = "Green means that a result came back. The result itself can be a failed one."
+                Resource   = "arn:aws:states:::states:startExecution.sync:2"
+                Parameters = { "StateMachineArn" = lane.folder_workflow, "Input.$" = "$" }
+                ResultPath = "$.child_execution"
+                Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "KeepFolderResult" }]
+                Next       = "KeepFolderResult"
+              }
+              KeepFolderResult = {
+                Type       = "Task"
+                Comment    = "Checks the returned result against the saved evidence of this run, folder, account and plan."
+                Resource   = local.lambda_arns["render-pr"]
+                Parameters = local.keep_folder_result_parameters
+                ResultPath = "$.kept"
+                Retry      = local.lambda_service_retry
+                Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FolderResultNotConfirmed" }]
+                Next       = "DidFolderSucceed"
+              }
+              DidFolderSucceed = {
+                Type = "Choice"
+                Choices = [
+                  {
+                    And = [
+                      { Variable = "$.kept.status", IsPresent = false },
+                      { Variable = "$.kept.output.succeeded", IsPresent = true },
+                      { Variable = "$.kept.output.succeeded", BooleanEquals = true },
+                      { Variable = "$.kept.output.exec_id", IsPresent = true },
+                      { Variable = "$.kept.output.exec_id", StringEqualsPath = "$.kept.execution_id" },
+                      { Variable = "$.kept.folder", StringEqualsPath = "$.folder" },
+                      { Variable = "$.kept.account_id", StringEqualsPath = "$.account_id" },
+                    ]
+                    Next = "FolderFinished"
+                  },
+                  { Variable = "$.kept.stop_reason", IsPresent = true, Next = "StopAtThisFolder" },
+                ]
+                Default = "FolderResultNotConfirmed"
+              }
+              FolderFinished = { Type = "Pass", OutputPath = "$.kept", End = true }
+              StopAtThisFolder = {
+                Type      = "Fail"
+                Comment   = "No later folder starts."
+                Error     = "FolderExecutionFailed"
+                CausePath = "States.Format('Stopped at folder {}: {}.', $.folder, $.kept.stop_reason)"
+              }
+              FolderResultNotConfirmed = {
+                Type      = "Fail"
+                Comment   = "No later folder starts. This folder can have succeeded."
+                Error     = "FolderResultNotConfirmed"
+                CausePath = "States.Format('Stopped at folder {}: its result could not be checked.', $.folder)"
+              }
+            }
+          }
+          Next = "SaveResultAndUnlock"
+        }
+        NoteWrongAction = {
+          Type       = "Pass"
+          Result     = { failed_step = "RouteAction", first_cause = lane.wrong_action }
+          ResultPath = "$.pipeline_failure"
+          Next       = "RecordStoppedRun"
+        }
+        NoteConfirmFailed = {
+          Type       = "Pass"
+          Result     = { failed_step = lane.confirm_stage, first_cause = "The approval could not be confirmed. No folder was started." }
+          ResultPath = "$.pipeline_failure"
+          Next       = "RecordStoppedRun"
+        }
+        NoteWhichFolderStopped = {
+          Type = "Pass"
+          Parameters = {
+            failed_step     = "RunFoldersSequential"
+            "first_cause.$" = "$.pipeline_failure.Cause"
+          }
+          ResultPath = "$.pipeline_failure"
+          Next       = "RecordStoppedRun"
+        }
+        NoteFoldersFailed = {
+          Type       = "Pass"
+          Result     = { failed_step = "RunFoldersSequential", first_cause = "The folder loop stopped before it returned its results." }
+          ResultPath = "$.pipeline_failure"
+          Next       = "RecordStoppedRun"
+        }
+      })
+    }
+  }
 }
 
 resource "aws_iam_role" "stepfunction_apply" {
@@ -155,171 +338,9 @@ resource "aws_cloudwatch_log_group" "step_function_destroy" {
 }
 
 resource "aws_sfn_state_machine" "openci_tf_apply" {
-  name     = "${var.project_name}-apply"
-  role_arn = aws_iam_role.stepfunction_apply.arn
-  definition = jsonencode({
-    StartAt = "RouteAction"
-    States = merge(local.mutation_outer_shared_terminal_states, {
-      RouteAction = {
-        Type = "Choice"
-        Choices = [{
-          And = [
-            { Variable = "$.intent_confirm", IsPresent = true },
-            { Variable = "$.intent_confirm", BooleanEquals = true },
-            { Variable = "$.action", StringEquals = "apply" },
-          ]
-          Next = "ConfirmApplyIntent"
-        }]
-        Default = "FailRouteAction"
-      }
-      ConfirmApplyIntent = {
-        Type     = "Task"
-        Resource = local.lambda_arns["intent-confirm"]
-        Catch    = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FailConfirmApplyIntent" }]
-        Next     = "RouteAfterConfirm"
-      }
-      RouteAfterConfirm = {
-        Type = "Choice"
-        Choices = [{
-          And = [
-            { Variable = "$.intent_failed", IsPresent = true },
-            { Variable = "$.intent_failed", BooleanEquals = true },
-          ]
-          Next = "IntentFailed"
-        }]
-        Default = "ValidateAndResolve"
-      }
-      IntentFailed = { Type = "Fail", Error = "IntentFailed", Cause = "apply intent gate failed" }
-      ValidateAndResolve = {
-        Type     = "Task"
-        Resource = local.lambda_arns["validate-and-resolve"]
-        Catch = [
-          { ErrorEquals = ["ConfigResolutionError"], ResultPath = null, Next = "NormalizeConfigError" },
-          { ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FailValidateAndResolve" },
-        ]
-        Next = "RenderPlaceholder"
-      }
-      # A Catch transition must target a state. This Task remains as that
-      # envelope while the render Lambda owns the bounded result shaping.
-      NormalizeConfigError = {
-        Type     = "Task"
-        Resource = local.lambda_arns["render-pr"]
-        Parameters = {
-          normalize_config_error = true
-          "state.$"              = "$"
-        }
-        Retry = [{ ErrorEquals = ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], IntervalSeconds = 1, MaxAttempts = 3, BackoffRate = 2.0 }]
-        Catch = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FailValidateAndResolve" }]
-        Next  = "RenderPR"
-      }
-      RenderPlaceholder = {
-        Type     = "Task"
-        Resource = local.lambda_arns["render-pr"]
-        Parameters = {
-          placeholder                = true
-          "webhook_info.$"           = "$.webhook_info"
-          "settings.$"               = "$.settings"
-          "action.$"                 = "$.action"
-          "run_id.$"                 = "$.run_id"
-          "notification_target.$"    = "$.notification_target"
-          "map_items.$"              = "$.map_items"
-          "skipped.$"                = "$.skipped"
-          "folders.$"                = "$.folders"
-          "all_flag.$"               = "$.all_flag"
-          "affected_flag.$"          = "$.affected_flag"
-          "requested_comment_id.$"   = "$.requested_comment_id"
-          "requested_comment_body.$" = "$.requested_comment_body"
-          "intent_comment_id.$"      = "$.intent_comment_id"
-          "consumed_confirm_token.$" = "$.consumed_confirm_token"
-          "execution_arn.$"          = "$$.Execution.Id"
-          outcomes                   = []
-        }
-        ResultPath = null
-        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "RunFoldersSequential" }]
-        Next       = "RunFoldersSequential"
-      }
-      RunFoldersSequential = {
-        Type           = "Map"
-        ItemsPath      = "$.map_items"
-        MaxConcurrency = 1
-        ResultPath     = "$.outcomes"
-        ItemSelector = {
-          "run_id.$"                     = "$$.Map.Item.Value.run_id"
-          "folder.$"                     = "$$.Map.Item.Value.folder"
-          "account_id.$"                 = "$$.Map.Item.Value.account_id"
-          "account_binding.$"            = "$$.Map.Item.Value.b"
-          "action.$"                     = "$$.Map.Item.Value.action"
-          "attempt.$"                    = "$$.Map.Item.Value.attempt"
-          "budget.$"                     = "$$.Map.Item.Value.budget"
-          "deadline_at.$"                = "$$.Map.Item.Value.deadline_at"
-          "step_index.$"                 = "$.step_index"
-          "pipeline_plan_focus.$"        = "$$.Map.Item.Value.pipeline_plan_focus"
-          "folder_config.$"              = "$$.Map.Item.Value.c"
-          "execution_id.$"               = "$$.Map.Item.Value.e"
-          "folder_pin.$"                 = "$$.Map.Item.Value.folder_pin"
-          "source_plan_run_id.$"         = "$$.Map.Item.Value.source_plan_run_id"
-          "grace_seconds.$"              = "$$.Map.Item.Value.grace_seconds"
-          "command_context.$"            = "$$.Map.Item.Value.command_context"
-          "run_folders.$"                = "$.folders"
-          "upstream_urls.$"              = "$.map_shared.upstream_urls"
-          "repo_name.$"                  = "$.map_shared.repo_name"
-          "git_url.$"                    = "$.map_shared.git_url"
-          "commit_hash.$"                = "$.map_shared.commit_hash"
-          "ssm_openci_tf_github_token.$" = "$.map_shared.ssm_openci_tf_github_token"
-          "ssm_infracost_api_key.$"      = "$.map_shared.ssm_infracost_api_key"
-          "rules_commit.$"               = "$.map_shared.rules_commit"
-          "rules_tree.$"                 = "$.map_shared.rules_tree"
-        }
-        Catch = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FailRunFolders" }]
-        Iterator = {
-          StartAt = "GraceWait"
-          States = {
-            GraceWait = {
-              Type        = "Wait"
-              SecondsPath = "$.grace_seconds"
-              Next        = "SequentialRunFolder"
-            }
-            SequentialRunFolder = {
-              Type       = "Task"
-              Resource   = "arn:aws:states:::states:startExecution.sync:2"
-              Parameters = { "StateMachineArn" = var.run_folder_apply_state_machine_arn, "Input.$" = "$" }
-              ResultPath = "$.child_execution"
-              Next       = "SequentialRouteChildOutcome"
-            }
-            SequentialRouteChildOutcome = {
-              Type = "Choice"
-              Choices = [{
-                And = [
-                  { Variable = "$.child_execution.Output", IsPresent = true },
-                  { Variable = "$.child_execution.Output.exec_id", IsPresent = true },
-                  { Variable = "$.child_execution.Output.succeeded", IsPresent = true },
-                  { Variable = "$.child_execution.Output.succeeded", BooleanEquals = true },
-                ]
-                Next = "SequentialNormalizeFolderOutcome"
-              }]
-              Default = "SequentialFailFolderIteration"
-            }
-            SequentialNormalizeFolderOutcome = {
-              Type     = "Task"
-              Resource = local.lambda_arns["render-pr"]
-              Parameters = {
-                normalize_folder_outcome = true
-                "state.$"                = "$"
-              }
-              Retry = [{ ErrorEquals = ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], IntervalSeconds = 1, MaxAttempts = 3, BackoffRate = 2.0 }]
-              End   = true
-            }
-            SequentialFailFolderIteration = { Type = "Fail", Error = "FolderExecutionFailed", CausePath = "States.Format('sequential folder execution failed: {}', $.folder)" }
-          }
-        }
-        Next = "RenderPR"
-      }
-      FailRouteAction        = { Type = "Pass", Result = { failed_step = "RouteAction" }, ResultPath = "$.pipeline_failure", Next = "RenderPipelineFailure" }
-      FailConfirmApplyIntent = { Type = "Pass", Result = { failed_step = "ConfirmApplyIntent" }, ResultPath = "$.pipeline_failure", Next = "RenderPipelineFailure" }
-      FailValidateAndResolve = { Type = "Pass", Result = { failed_step = "ValidateAndResolve" }, ResultPath = "$.pipeline_failure", Next = "RenderPipelineFailure" }
-      FailRunFolders         = { Type = "Pass", Result = { failed_step = "RunFoldersSequential" }, ResultPath = "$.pipeline_failure", Next = "RenderPipelineFailure" }
-    })
-  })
+  name       = "${var.project_name}-apply"
+  role_arn   = aws_iam_role.stepfunction_apply.arn
+  definition = jsonencode(local.mutation_outer_definitions["apply"])
   logging_configuration {
     log_destination        = "${aws_cloudwatch_log_group.step_function_apply.arn}:*"
     level                  = "ERROR"
@@ -329,171 +350,9 @@ resource "aws_sfn_state_machine" "openci_tf_apply" {
 }
 
 resource "aws_sfn_state_machine" "openci_tf_destroy" {
-  name     = "${var.project_name}-destroy"
-  role_arn = aws_iam_role.stepfunction_destroy.arn
-  definition = jsonencode({
-    StartAt = "RouteAction"
-    States = merge(local.mutation_outer_shared_terminal_states, {
-      RouteAction = {
-        Type = "Choice"
-        Choices = [{
-          And = [
-            { Variable = "$.intent_confirm", IsPresent = true },
-            { Variable = "$.intent_confirm", BooleanEquals = true },
-            { Variable = "$.action", StringEquals = "destroy" },
-          ]
-          Next = "ConfirmDestroyIntent"
-        }]
-        Default = "FailRouteAction"
-      }
-      ConfirmDestroyIntent = {
-        Type     = "Task"
-        Resource = local.lambda_arns["intent-confirm"]
-        Catch    = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FailConfirmDestroyIntent" }]
-        Next     = "RouteAfterConfirm"
-      }
-      RouteAfterConfirm = {
-        Type = "Choice"
-        Choices = [{
-          And = [
-            { Variable = "$.intent_failed", IsPresent = true },
-            { Variable = "$.intent_failed", BooleanEquals = true },
-          ]
-          Next = "IntentFailed"
-        }]
-        Default = "ValidateAndResolve"
-      }
-      IntentFailed = { Type = "Fail", Error = "IntentFailed", Cause = "destroy intent gate failed" }
-      ValidateAndResolve = {
-        Type     = "Task"
-        Resource = local.lambda_arns["validate-and-resolve"]
-        Catch = [
-          { ErrorEquals = ["ConfigResolutionError"], ResultPath = null, Next = "NormalizeConfigError" },
-          { ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FailValidateAndResolve" },
-        ]
-        Next = "RenderPlaceholder"
-      }
-      # A Catch transition must target a state. This Task remains as that
-      # envelope while the render Lambda owns the bounded result shaping.
-      NormalizeConfigError = {
-        Type     = "Task"
-        Resource = local.lambda_arns["render-pr"]
-        Parameters = {
-          normalize_config_error = true
-          "state.$"              = "$"
-        }
-        Retry = [{ ErrorEquals = ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], IntervalSeconds = 1, MaxAttempts = 3, BackoffRate = 2.0 }]
-        Catch = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FailValidateAndResolve" }]
-        Next  = "RenderPR"
-      }
-      RenderPlaceholder = {
-        Type     = "Task"
-        Resource = local.lambda_arns["render-pr"]
-        Parameters = {
-          placeholder                = true
-          "webhook_info.$"           = "$.webhook_info"
-          "settings.$"               = "$.settings"
-          "action.$"                 = "$.action"
-          "run_id.$"                 = "$.run_id"
-          "notification_target.$"    = "$.notification_target"
-          "map_items.$"              = "$.map_items"
-          "skipped.$"                = "$.skipped"
-          "folders.$"                = "$.folders"
-          "all_flag.$"               = "$.all_flag"
-          "affected_flag.$"          = "$.affected_flag"
-          "requested_comment_id.$"   = "$.requested_comment_id"
-          "requested_comment_body.$" = "$.requested_comment_body"
-          "intent_comment_id.$"      = "$.intent_comment_id"
-          "consumed_confirm_token.$" = "$.consumed_confirm_token"
-          "execution_arn.$"          = "$$.Execution.Id"
-          outcomes                   = []
-        }
-        ResultPath = null
-        Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "RunFoldersSequential" }]
-        Next       = "RunFoldersSequential"
-      }
-      RunFoldersSequential = {
-        Type           = "Map"
-        ItemsPath      = "$.map_items"
-        MaxConcurrency = 1
-        ResultPath     = "$.outcomes"
-        ItemSelector = {
-          "run_id.$"                     = "$$.Map.Item.Value.run_id"
-          "folder.$"                     = "$$.Map.Item.Value.folder"
-          "account_id.$"                 = "$$.Map.Item.Value.account_id"
-          "account_binding.$"            = "$$.Map.Item.Value.b"
-          "action.$"                     = "$$.Map.Item.Value.action"
-          "attempt.$"                    = "$$.Map.Item.Value.attempt"
-          "budget.$"                     = "$$.Map.Item.Value.budget"
-          "deadline_at.$"                = "$$.Map.Item.Value.deadline_at"
-          "step_index.$"                 = "$.step_index"
-          "pipeline_plan_focus.$"        = "$$.Map.Item.Value.pipeline_plan_focus"
-          "folder_config.$"              = "$$.Map.Item.Value.c"
-          "execution_id.$"               = "$$.Map.Item.Value.e"
-          "folder_pin.$"                 = "$$.Map.Item.Value.folder_pin"
-          "source_plan_run_id.$"         = "$$.Map.Item.Value.source_plan_run_id"
-          "grace_seconds.$"              = "$$.Map.Item.Value.grace_seconds"
-          "command_context.$"            = "$$.Map.Item.Value.command_context"
-          "run_folders.$"                = "$.folders"
-          "upstream_urls.$"              = "$.map_shared.upstream_urls"
-          "repo_name.$"                  = "$.map_shared.repo_name"
-          "git_url.$"                    = "$.map_shared.git_url"
-          "commit_hash.$"                = "$.map_shared.commit_hash"
-          "ssm_openci_tf_github_token.$" = "$.map_shared.ssm_openci_tf_github_token"
-          "ssm_infracost_api_key.$"      = "$.map_shared.ssm_infracost_api_key"
-          "rules_commit.$"               = "$.map_shared.rules_commit"
-          "rules_tree.$"                 = "$.map_shared.rules_tree"
-        }
-        Catch = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FailRunFolders" }]
-        Iterator = {
-          StartAt = "GraceWait"
-          States = {
-            GraceWait = {
-              Type        = "Wait"
-              SecondsPath = "$.grace_seconds"
-              Next        = "SequentialRunFolder"
-            }
-            SequentialRunFolder = {
-              Type       = "Task"
-              Resource   = "arn:aws:states:::states:startExecution.sync:2"
-              Parameters = { "StateMachineArn" = var.run_folder_destroy_state_machine_arn, "Input.$" = "$" }
-              ResultPath = "$.child_execution"
-              Next       = "SequentialRouteChildOutcome"
-            }
-            SequentialRouteChildOutcome = {
-              Type = "Choice"
-              Choices = [{
-                And = [
-                  { Variable = "$.child_execution.Output", IsPresent = true },
-                  { Variable = "$.child_execution.Output.exec_id", IsPresent = true },
-                  { Variable = "$.child_execution.Output.succeeded", IsPresent = true },
-                  { Variable = "$.child_execution.Output.succeeded", BooleanEquals = true },
-                ]
-                Next = "SequentialNormalizeFolderOutcome"
-              }]
-              Default = "SequentialFailFolderIteration"
-            }
-            SequentialNormalizeFolderOutcome = {
-              Type     = "Task"
-              Resource = local.lambda_arns["render-pr"]
-              Parameters = {
-                normalize_folder_outcome = true
-                "state.$"                = "$"
-              }
-              Retry = [{ ErrorEquals = ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], IntervalSeconds = 1, MaxAttempts = 3, BackoffRate = 2.0 }]
-              End   = true
-            }
-            SequentialFailFolderIteration = { Type = "Fail", Error = "FolderExecutionFailed", CausePath = "States.Format('sequential folder execution failed: {}', $.folder)" }
-          }
-        }
-        Next = "RenderPR"
-      }
-      FailRouteAction          = { Type = "Pass", Result = { failed_step = "RouteAction" }, ResultPath = "$.pipeline_failure", Next = "RenderPipelineFailure" }
-      FailConfirmDestroyIntent = { Type = "Pass", Result = { failed_step = "ConfirmDestroyIntent" }, ResultPath = "$.pipeline_failure", Next = "RenderPipelineFailure" }
-      FailValidateAndResolve   = { Type = "Pass", Result = { failed_step = "ValidateAndResolve" }, ResultPath = "$.pipeline_failure", Next = "RenderPipelineFailure" }
-      FailRunFolders           = { Type = "Pass", Result = { failed_step = "RunFoldersSequential" }, ResultPath = "$.pipeline_failure", Next = "RenderPipelineFailure" }
-    })
-  })
+  name       = "${var.project_name}-destroy"
+  role_arn   = aws_iam_role.stepfunction_destroy.arn
+  definition = jsonencode(local.mutation_outer_definitions["destroy"])
   logging_configuration {
     log_destination        = "${aws_cloudwatch_log_group.step_function_destroy.arn}:*"
     level                  = "ERROR"

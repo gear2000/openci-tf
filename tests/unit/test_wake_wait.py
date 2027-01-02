@@ -27,7 +27,7 @@ _WAKE_FIELDS = ("exec_id", "poll_seconds", "wake_expire_ttl")
 def _pending_state(
     monkeypatch: pytest.MonkeyPatch, *, folder: str = "app", attempt: int = 0
 ) -> dict[str, Any]:
-    """The state after ProbeDone found no marker, with the probe's real answer."""
+    """The state after LookForResult found no marker, with the probe's real answer."""
     monkeypatch.setenv("DONE_BUCKET_NAME", "done")
     monkeypatch.delenv("ENGINE_CODEBUILD_PROJECT_NAME", raising=False)
     monkeypatch.setattr(poll_done, "get_bounded_json_with_meta", lambda *_args: (None, None))
@@ -88,15 +88,15 @@ def _resolve(value: Any, state: dict[str, Any], token: str) -> Any:
 
 
 def _put_item(definition: dict[str, Any], state: dict[str, Any], token: str = "token") -> dict[str, Any]:
-    return _resolve(definition["States"]["WaitForWake"]["Parameters"], state, token)
+    return _resolve(definition["States"]["WaitForResult"]["Parameters"], state, token)
 
 
 def _walk(
     definition: dict[str, Any], state: dict[str, Any], wake_error: str | None
 ) -> tuple[list[str], dict[str, Any]]:
     """Follow the graph from the routing of a probe answer to the next probe."""
-    path, name = [], "RouteProbeOutcome"
-    while name != "ProbeDone":
+    path, name = [], "WhatHappened"
+    while name != "LookForResult":
         assert len(path) < 5, f"no probe after {path}"
         path.append(name)
         step = definition["States"][name]
@@ -108,7 +108,7 @@ def _walk(
         if step["Type"] == "Wait":
             name = step["Next"]
             continue
-        assert name == "WaitForWake", f"unexpected task {name}"
+        assert name == "WaitForResult", f"unexpected task {name}"
         _put_item(definition, state)
         present, seconds = _lookup(state, step["TimeoutSecondsPath"])
         assert present and type(seconds) is int and seconds > 0
@@ -129,10 +129,10 @@ def _walk(
 @pytest.mark.parametrize(
     ("wake_error", "waits"),
     [
-        (None, ["WaitForWake"]),
-        ("States.Timeout", ["WaitForWake"]),
-        ("States.TaskFailed", ["WaitForWake", "WaitBeforeProbe"]),
-        ("DynamoDb.AccessDeniedException", ["WaitForWake", "WaitBeforeProbe"]),
+        (None, ["WaitForResult"]),
+        ("States.Timeout", ["WaitForResult"]),
+        ("States.TaskFailed", ["WaitForResult", "WaitBeforeChecking"]),
+        ("DynamoDb.AccessDeniedException", ["WaitForResult", "WaitBeforeChecking"]),
     ],
     ids=["event", "no-event", "task-failed", "write-denied"],
 )
@@ -142,7 +142,7 @@ def test_every_wait_ends_at_the_next_probe_with_the_same_input(
     definition = load_rendered_run_folder_definition(lane)
     before = _pending_state(monkeypatch)
     path, after = _walk(definition, copy.deepcopy(before), wake_error)
-    assert path == ["RouteProbeOutcome", *waits]
+    assert path == ["WhatHappened", *waits]
     assert after == before
 
 
@@ -156,14 +156,14 @@ def test_answer_without_the_new_fields_takes_the_fixed_wait(
     for name in _WAKE_FIELDS if missing == "all" else (missing,):
         del before["probe"][name]
     path, after = _walk(definition, copy.deepcopy(before), None)
-    assert path == ["RouteProbeOutcome", "WaitBeforeProbe"]
+    assert path == ["WhatHappened", "WaitBeforeChecking"]
     assert after == before
 
 
 @pytest.mark.parametrize("lane", _LANES)
 def test_wait_for_wake_definition(lane: str) -> None:
     states = load_rendered_run_folder_definition(lane)["States"]
-    assert states["WaitForWake"] == {
+    assert {key: value for key, value in states["WaitForResult"].items() if key != "Comment"} == {
         "Type": "Task",
         "Resource": "arn:aws:states:::aws-sdk:dynamodb:putItem.waitForTaskToken",
         "Parameters": {
@@ -178,12 +178,13 @@ def test_wait_for_wake_definition(lane: str) -> None:
         "TimeoutSecondsPath": "$.probe.poll_seconds",
         "ResultPath": None,
         "Catch": [
-            {"ErrorEquals": ["States.Timeout"], "ResultPath": None, "Next": "ProbeDone"},
-            {"ErrorEquals": ["States.ALL"], "ResultPath": None, "Next": "WaitBeforeProbe"},
+            {"ErrorEquals": ["States.Timeout"], "ResultPath": None, "Next": "LookForResult"},
+            {"ErrorEquals": ["States.ALL"], "ResultPath": None, "Next": "WaitBeforeChecking"},
         ],
-        "Next": "ProbeDone",
+        "Next": "LookForResult",
     }
-    assert states["WaitBeforeProbe"] == {"Type": "Wait", "Seconds": 30, "Next": "ProbeDone"}
+    fixed_wait = {name: value for name, value in states["WaitBeforeChecking"].items() if name != "Comment"}
+    assert fixed_wait == {"Type": "Wait", "Seconds": 30, "Next": "LookForResult"}
 
 
 def test_row_has_the_key_that_the_wake_lambda_reads(monkeypatch: pytest.MonkeyPatch) -> None:

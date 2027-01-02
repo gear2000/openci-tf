@@ -93,7 +93,7 @@ def _shared_map_context() -> dict:
 
 
 def test_normal_plan_map_item_without_pin_selects_safe_outer_fields():
-    block = _terraform_block(_READ_OUTER_LOCALS, "RunFolders")
+    block = _terraform_block(_READ_OUTER_LOCALS, "RunFoldersTogether")
     assert "folder_pin" not in block
     assert "source_plan_run_id" not in block
     merged = merge_map_item(_shared_map_context(), _plan_map_item())
@@ -104,7 +104,7 @@ def test_normal_plan_map_item_without_pin_selects_safe_outer_fields():
 def test_mutation_sequential_map_item_selector_keeps_pin_fields():
     block = _terraform_block(
         "infra/deploy/modules/openci_tf/step_function_mutation_outer.tf",
-        "RunFoldersSequential",
+        "(lane.folder_loop)",
     )
     assert '"folder_pin.$"' in block
     assert '"source_plan_run_id.$"' in block
@@ -114,12 +114,12 @@ def test_mutation_sequential_map_item_selector_keeps_pin_fields():
 
 
 def test_placeholder_render_failure_routes_to_read_step_gate_or_mutation_map():
-    block = _terraform_block(_READ_OUTER_LOCALS, "RenderPlaceholder")
-    assert 'Next = "NextStep"' in block
+    block = _terraform_block(_READ_OUTER_LOCALS, "ShowProgressComment")
+    assert 'Next = "AnyFoldersToRun"' in block
     assert "RouteFolderConcurrency" not in block
-    assert route_after_placeholder_failure("apply") == "RunFoldersSequential"
-    assert route_after_placeholder_failure("destroy") == "RunFoldersSequential"
-    assert route_after_placeholder_failure("plan") == "NextStep"
+    assert route_after_placeholder_failure("apply") == "ApplyFoldersInOrder"
+    assert route_after_placeholder_failure("destroy") == "DestroyFoldersInOrder"
+    assert route_after_placeholder_failure("plan") == "AnyFoldersToRun"
 
 
 def test_only_preparation_expiry_can_retry_with_mutation_pins():
@@ -179,7 +179,7 @@ def test_safe_collect_lane_omits_source_plan_run_id():
     }
     params = collect_task_parameters(state, mutation=False)
     assert "source_plan_run_id" not in params
-    block = _terraform_block("infra/deploy/modules/run_folder/step_function.tf", "Collect")
+    block = _terraform_block("infra/deploy/modules/run_folder/step_function.tf", "SaveFolderEvidence")
     for field in ("rules_commit", "rules_tree"):
         assert f'"{field}.$"' in block and f'"$.{field}"' in block
         assert params[field] == state[field]
@@ -189,10 +189,9 @@ def test_safe_collect_lane_omits_source_plan_run_id():
 
 def test_collect_asl_parameters_resolve_probe_step_failure_for_both_lanes():
     for lane, mutation in (("read", False), ("apply", True), ("destroy", True)):
-        collect_name = "CollectMutation" if mutation else "Collect"
-        parameters = load_rendered_run_folder_definition(lane)["States"][collect_name]["Parameters"]
+        parameters = load_rendered_run_folder_definition(lane)["States"]["SaveFolderEvidence"]["Parameters"]
         assert parameters["step_failure.$"] == "$.probe.step_failure"
-    parameters = load_rendered_run_folder_definition("read")["States"]["Collect"]["Parameters"]
+    parameters = load_rendered_run_folder_definition("read")["States"]["SaveFolderEvidence"]["Parameters"]
     base = {
         **_plan_map_item(),
         **_shared_map_context(),

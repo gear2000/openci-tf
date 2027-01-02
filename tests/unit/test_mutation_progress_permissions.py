@@ -143,11 +143,11 @@ def test_a_folder_list_that_does_not_fit_gives_the_link_and_no_guess(
 @pytest.mark.parametrize("action", ["apply", "destroy"])
 def test_the_state_machines_pass_the_folder_list_to_that_lambda(action: str) -> None:
     outer = render_mutation_outer_definition(f"openci_tf_{action}")
-    assert outer["States"]["RunFoldersSequential"]["ItemSelector"]["run_folders.$"] == "$.folders"
+    assert outer["States"][f"{action.title()}FoldersInOrder"]["ItemSelector"]["run_folders.$"] == "$.folders"
     # Every state between the list and the Lambda passes its whole input on.
-    folder_states = outer["States"]["RunFoldersSequential"]["Iterator"]["States"]
-    assert folder_states["SequentialRunFolder"]["Parameters"]["Input.$"] == "$"
-    submit = load_rendered_run_folder_definition(action)["States"]["PrepareAndSubmit"]
+    folder_states = outer["States"][f"{action.title()}FoldersInOrder"]["Iterator"]["States"]
+    assert folder_states[f"{action.title()}Folder"]["Parameters"]["Input.$"] == "$"
+    submit = load_rendered_run_folder_definition(action)["States"]["SubmitJob"]
     assert not {"Parameters", "InputPath"} & set(submit)
 
 
@@ -160,4 +160,4 @@ def test_the_largest_folder_list_fits_the_reserve_of_the_folder_state() -> None:
 @pytest.mark.parametrize("action", ["apply", "destroy"])
 def test_a_resolve_step_that_failed_is_never_tried_again(action: str) -> None:
     """The console says that such a run changed nothing. A second try could still start a folder."""
-    assert "Retry" not in render_mutation_outer_definition(f"openci_tf_{action}")["States"]["ValidateAndResolve"]
+    assert "Retry" not in render_mutation_outer_definition(f"openci_tf_{action}")["States"]["ResolveFoldersAndLock"]

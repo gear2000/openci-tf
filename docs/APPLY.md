@@ -169,7 +169,8 @@ and uses a single-use confirmation token. See [Pipelines](PIPELINES.md).
 
 ## Ask-if tree (step 1)
 
-Every failure posts a PR comment and ends the run in `IntentFailed`:
+Every failure posts a PR comment and ends the run at the red step `RequestRefused` with the
+error `IntentFailed`. Nothing was changed:
 
 1. Each required folder's account registration has `enable_apply` set to true
    (default false) and an explicit `poweruser_role_name`. Enabling an older
@@ -396,17 +397,36 @@ log. Each line appears only when its source is recorded:
 - If the links are too long for one comment, the list says how many folders it leaves out.
 
 The **Step Functions execution** link is always the way back to the run. In that execution, open
-`RunFoldersSequential` and then the inner execution of the folder. The output of its
-`PrepareAndSubmit` step records `codebuild_build_id` on CodeBuild lanes and
+`ApplyFoldersInOrder` or `DestroyFoldersInOrder` and then the inner execution of the folder.
+A comment or an older run can call this step `RunFoldersSequential`. The output of the inner
+`SubmitJob` step records `codebuild_build_id` on CodeBuild lanes and
 `engine_execution_arn` on engine Lambda lanes. If the comment has no build link, use Step
 Functions and, when the folder ran on Lambda, the recorded engine execution identity before you
 treat the folder as finished.
+
+The folder loop goes on only after `KeepFolderResult` checked that the returned result matches
+the saved record of this run, folder, account and plan. A green `ApplyFolder` means only that a
+result came back. When the loop stops, `StopAtThisFolder` says "the command did not succeed" only
+if the saved record of the folder says that it failed. If the folder returned a failure that its
+record does not confirm, it says "its result is unknown". For example, an apply can finish and then
+fail to save its output files. Other texts say what could not be confirmed. Later folders never
+start. The last step of the run tells how it ended:
+
+| Last step | What it means |
+|-----------|---------------|
+| `Done` | Every folder succeeded. The comment is posted by its own workflow. |
+| `RunFailed` | The cause names the first folder that failed or whose result is unknown. Later folders did not start. |
+| `Blocked` | Another run holds a folder. Nothing failed in this run. |
+| `DeliveryStartFailed` | The commands are over, and the cause says how they ended. Only the comment is missing. |
+| `ResultUnavailable` | The result of the run could not be saved. The saved rows of the folders stay. |
+| `CleanupFailed` | The run could not be closed, so a folder can still be locked. |
+| `OutcomeUnavailable` | The run has no readable outcome. Check its folders before you run it again. |
 
 | Result | Meaning |
 | --- | --- |
 | `succeeded ✅` | The command finished. The totals are the ones it printed. Without them the comment says that they were not recorded. |
 | `failed ❌` | The command stopped. The comment lists what finished, and what failed or never reported a result. |
-| `result unknown ❔` | No result was recorded, or openci-tf stopped waiting at the deadline. The command may still be running and resources may have changed. Check that it has ended before you plan again. |
+| `result unknown ❔` | The saved record does not confirm the result. That includes a missing or unreadable record, output files that were not saved, openci-tf stopping at its deadline, or the worker job stopping at its time limit. The command may still be running and resources may have changed. Check that it has ended before you plan again. |
 | `not run ⏭️` | The folder was skipped. |
 
 A failed or unconfirmed resource can be partly changed, so the comment never says
@@ -494,7 +514,7 @@ while the current checkpoint is waiting for confirmation.
    another PR or submitted for the wrong action deletes only the failed
    confirmation comment.
 
-Early mutation failures (before or during confirmation) go through `RenderPipelineFailure`.
+Early mutation failures (before or during confirmation) go through `RecordStoppedRun`.
 That step shows the failure first and then deletes the pending comments of its own run, for read-only runs too. Pending comments and
 apply or destroy failures of other runs stay, and so do the comments of people. The mutation start input initializes
 `requested_comment_id`, `requested_comment_body`, `intent_comment_id`, and

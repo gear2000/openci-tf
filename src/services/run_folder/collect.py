@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from botocore.exceptions import BotoCoreError, ClientError
 
 from src.core.logging import get_logger
-from src.core.terminal_evidence import redact_and_bound_terminal_evidence
+from src.core.terminal_evidence import redact_and_bound_terminal_evidence, sanitize_captured_output
 from src.domain.engine.artifact_limits import MAX_DONE_MARKER_BYTES, MAX_MANIFEST_BYTES, MAX_RAW_ARTIFACT_BYTES
 from src.domain.engine.artifact_paths import pr_pointer_key
 from src.domain.engine.apply_result import parse_apply_result
@@ -28,11 +28,21 @@ from src.domain.engine.manifest import (
     build_manifest,
     validate_manifest_binding,
     validate_manifest_schema,
+    with_failure_reason,
 )
 from src.domain.engine.plan_artifacts import MAX_PLAN_METADATA_BYTES
+from src.domain.engine.operation_outcome import (
+    OperationOutcome,
+    incomplete_evidence,
+    read_operation_outcome,
+)
 from src.domain.engine.plan_summary import parse_plan_summary
-from src.domain.engine.result import ExecutionResult, derive_error_from_steps
-from src.domain.engine.step_terminal import probe_terminal_error, structured_step_failure
+from src.domain.engine.result import ExecutionResult, derive_error_from_steps, ended_without_result
+from src.domain.engine.step_terminal import (
+    bounded_step_output_message,
+    probe_terminal_error,
+    structured_step_failure,
+)
 from src.domain.engine.summary import bounded_summary, validate_outer_child_output
 from src.core.mutation_execution_target import normalize_mutation_execution_target
 from src.domain.engine.pointer_publish import publish_execution_pointer
@@ -69,6 +79,33 @@ _STAGE_OUTPUTS = (
     ("apply.out", "apply"),
     ("destroy.out", "destroy"),
 )
+
+
+def _read_outcome(done_uri: str, exec_id: str) -> OperationOutcome | None:
+    """Read how a failed script ended. None when no record can be read, or when it does not fit."""
+    bucket, key = done_uri.removeprefix("s3://").split("/", 1)
+    try:
+        marker = get_bounded_json(bucket, key, MAX_DONE_MARKER_BYTES)
+    except (BotoCoreError, ClientError, ValueError, TypeError) as error:
+        logger.warning("operation outcome unavailable: %s", type(error).__name__, extra={"exec_id": exec_id})
+        return None
+    return read_operation_outcome(marker, exec_id)
+
+
+def _saved_cause(manifest: dict, outcome: OperationOutcome, *, tmp_bucket: str) -> str | None:
+    """Find the error in the saved output of the failed stage. The marker has only the start of it."""
+    boundary = "openci-tf: end of the failed stage"
+    try:
+        texts = {name: _verified_text(manifest, name, tmp_bucket) for name, _ in _STAGE_OUTPUTS}
+    except (BotoCoreError, ClientError, ObjectTooLargeError) as error:
+        logger.warning("saved cause unavailable: %s", type(error).__name__, extra={"folder": manifest["folder"]})
+        return None
+    failed = [text for name in outcome.stage_files if (text := texts.pop(name, None))]
+    if not failed:
+        return None
+    # Another stage can be the one that calls a value a password, so all of them are read together.
+    together = sanitize_captured_output("\n".join([*failed, boundary, *filter(None, texts.values())]))
+    return bounded_step_output_message(together.partition(f"\n{boundary}")[0])
 
 
 def _collect_step_failure(event: dict) -> dict[str, object] | None:
@@ -307,6 +344,7 @@ def _persist_manifest_registry(
     plan_summary: dict[str, object] | None = None,
     outcome_evidence: dict[str, object] | None = None,
     execution_target: str | None = None,
+    result_unknown: bool = False,
 ) -> None:
     if not run_id or not folder or not os.environ.get("RUN_REGISTRY_TABLE_NAME"):
         return
@@ -321,7 +359,7 @@ def _persist_manifest_registry(
         account_id=account_id,
         execution_id=exec_id,
         attempt=attempt,
-        status="succeeded" if succeeded else "failed",
+        status="succeeded" if succeeded else "unknown" if result_unknown else "failed",
         manifest_s3_uri=str(manifest["manifest_s3_uri"]),
         manifest_sha256=str(manifest["manifest_sha256"]),
         outcome=outcome,
@@ -416,11 +454,12 @@ def handler(event: dict, _context: object) -> dict:
         plan_metadata = evidence.metadata
     done_uri = pointers.get("done") or f"s3://{done_bucket}/{exec_id}/done"
     package_uri = f"s3://{package_bucket}/{exec_id}.zip" if package_bucket else None
+    step_failure = _collect_step_failure(event)
     failure_reason = None
     if not event.get("succeeded"):
         raw_terminal = probe_terminal_error(
             error=event.get("error"),
-            step_failure=_collect_step_failure(event),
+            step_failure=step_failure,
         )
         bounded_failure = redact_and_bound_terminal_evidence(
             raw_terminal or "execution failed"
@@ -428,8 +467,26 @@ def handler(event: dict, _context: object) -> dict:
         if not isinstance(bounded_failure, str):
             raise TypeError("collect terminal error must be a string")
         failure_reason = bounded_failure
+    check_failure = None
     if evidence is not None and (failure_reason is None or evidence.entry is not None):
-        failure_reason = evidence.failure() or failure_reason
+        check_failure = evidence.failure()
+        failure_reason = check_failure or failure_reason
+    outcome = None
+    if not event.get("succeeded") and check_failure is None:
+        outcome = _read_outcome(done_uri, exec_id)
+    if outcome is not None and outcome.command_succeeded:
+        failure_reason = incomplete_evidence(outcome.failure())
+    elif outcome is not None and outcome.cut:
+        failure_reason = outcome.failure()
+    # The command of an unknown result may have changed resources, or all of them.
+    result_unknown = False
+    if action in {"apply", "destroy"} and not event.get("succeeded"):
+        if outcome is not None:
+            result_unknown = outcome.command_succeeded
+        else:
+            # A script also exits with an error when only its uploads failed or were cut off, and
+            # only its record tells that from a failed command. No steps means that it never ended.
+            result_unknown = bool(event.get("steps")) or ended_without_result(event.get("error"), event.get("steps"))
     pipeline_plan_focus = event.get("pipeline_plan_focus") is True
     manifest_object_key = manifest_key_for_layout(
         layout, repo_name=repo_name, run_id=run_id, folder_path=folder
@@ -478,6 +535,11 @@ def handler(event: dict, _context: object) -> dict:
         if not str(error).startswith("expected artifact missing:"):
             raise
         raise ValueError(f"{error}; {_step_failure_evidence(done_uri)}") from error
+    # Old files can be left in place of refused ones, so the cause needs every upload of this run.
+    if outcome is not None and outcome.cut and not outcome.command_succeeded and outcome.upload_exit == 0:
+        if cause := _saved_cause(manifest, outcome, tmp_bucket=tmp_bucket):
+            manifest = with_failure_reason(manifest, cause)
+            failure_reason = manifest["failure_reason"]
     pointers = dict(pointers)
     pointers["artifacts_prefix"] = f"s3://{tmp_bucket}/{folder_keys.prefix}"
     authoritative_manifest = manifest
@@ -621,6 +683,7 @@ def handler(event: dict, _context: object) -> dict:
                 plan_summary=plan_summary,
                 outcome_evidence=outcome_evidence,
                 execution_target=_recorded_execution_target(event),
+                result_unknown=result_unknown,
             )
             registry_error = None
             break

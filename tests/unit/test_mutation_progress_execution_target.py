@@ -100,7 +100,8 @@ def test_terminal_executor_wording_matches_action_state_and_target(
         assert "CodeBuild" not in body
         assert f"This {action} ran on Lambda." in body
         if state == "unknown":
-            assert "No result was recorded" in body
+            assert "No verified result was recorded." in body
+            assert "stopped waiting" not in body
     else:
         assert "CodeBuild job" in body
 

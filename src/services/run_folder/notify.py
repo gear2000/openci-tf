@@ -4,15 +4,20 @@
 
 from __future__ import annotations
 
+import math
 import os
 
 from botocore.exceptions import BotoCoreError, ClientError
 from requests.exceptions import RequestException
 
+from src.core.logging import get_logger
 from src.core.terminal_evidence import redact_and_bound_terminal_evidence
 from src.core.mutation_execution_target import normalize_mutation_execution_target
+from src.domain.deadlines import deadline_epoch
 from src.platform.aws import engine
 from src.platform.aws.run_registry import record_folder_submission_notification
+
+logger = get_logger(__name__)
 
 _MUTATION_ACTIONS = frozenset({"apply", "destroy"})
 _NOTIFICATION_ERRORS = (
@@ -35,17 +40,30 @@ def _record_notification(
     error: str | None = None,
     execution_target: str | None = None,
 ) -> None:
+    """Save how the notification went and the build, when one is known.
+
+    Losing this row must not lose the accepted job.
+    """
     if not os.environ.get("RUN_REGISTRY_TABLE_NAME"):
         return
-    record_folder_submission_notification(
-        run_id=str(event["run_id"]),
-        folder=str(event["folder"]),
-        execution_id=str(result["exec_id"]),
-        attempt=int(result["attempt"]),
-        notification_status=status,
-        notification_error=error,
-        execution_target=execution_target,
-    )
+    build_id = result.get("codebuild_build_id") if execution_target == "codebuild" else None
+    try:
+        record_folder_submission_notification(
+            run_id=str(event["run_id"]),
+            folder=str(event["folder"]),
+            execution_id=str(result["exec_id"]),
+            attempt=int(result["attempt"]),
+            notification_status=status,
+            notification_error=error,
+            execution_target=execution_target,
+            codebuild_build_id=build_id if isinstance(build_id, str) and build_id else None,
+        )
+    except (BotoCoreError, ClientError) as registry_error:
+        logger.warning(
+            "notification status not recorded: %s",
+            type(registry_error).__name__,
+            extra={"run_id": event["run_id"], "trigger_id": result["exec_id"]},
+        )
 
 
 def _bounded_notification_text(value: object) -> str:
@@ -106,9 +124,13 @@ def _notify_after_acceptance(
         if isinstance(raw_build_id, str) and raw_build_id:
             codebuild_build_id = raw_build_id
         else:
+            deadline_at = event.get("deadline_at")
             try:
+                # The job is already recorded, so a build that appears slowly costs only this wait.
                 codebuild_build_id = engine.resolve_codebuild_build_id(
-                    project_name, str(result["exec_id"]), max_attempts=1
+                    project_name,
+                    str(result["exec_id"]),
+                    give_up_at=deadline_epoch(deadline_at) if deadline_at else math.inf,
                 )
             except _NOTIFICATION_ERRORS as error:
                 return _notification_failure(event=event, result=result, error=error)
@@ -120,6 +142,8 @@ def _notify_after_acceptance(
                 "notification_status": "skipped",
                 "notification_reason": "CodeBuild build id is not available yet",
             }
+        # The comment can still fail, and a stopped run needs the build for its link.
+        result["codebuild_build_id"] = codebuild_build_id
     from src.services.run_folder.publish_mutation_progress import publish_mutation_progress
 
     command_context = event.get("command_context")
@@ -140,8 +164,6 @@ def _notify_after_acceptance(
         )
     except _NOTIFICATION_ERRORS as error:
         return _notification_failure(event=event, result=result, error=error)
-    if codebuild_build_id is not None:
-        result["codebuild_build_id"] = codebuild_build_id
     if publication.get("updated") is True:
         _record_notification(
             event=event, result=result, status="succeeded", execution_target=record_target

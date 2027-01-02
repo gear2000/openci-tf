@@ -91,11 +91,11 @@ def test_folder_config_from_dict_round_trip():
 
 
 def test_mutation_outer_has_grace_wait_before_folder():
-    assert "GraceWait" in MUTATION_OUTER
+    assert "TimeToCancel" in MUTATION_OUTER
     assert 'SecondsPath = "$.grace_seconds"' in MUTATION_OUTER
-    assert re.search(r'StartAt = "GraceWait"', MUTATION_OUTER)
-    grace_idx = MUTATION_OUTER.index("GraceWait")
-    run_idx = MUTATION_OUTER.index("SequentialRunFolder")
+    assert re.search(r'StartAt = "TimeToCancel"', MUTATION_OUTER)
+    grace_idx = MUTATION_OUTER.index("TimeToCancel")
+    run_idx = MUTATION_OUTER.index("(lane.folder_task)")
     assert grace_idx < run_idx
 
 

@@ -196,6 +196,7 @@ def test_deliver_replays_bundle_and_grants_checkpoint_after_delivery_mark(
         ),
     )
     monkeypatch.setattr(render, "publication_already_delivered", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(render, "publication_pending_head_mismatch", lambda *_args, **_kwargs: False)
 
     result = render.handler({**_event(), "publish_pending_github_pr": True}, object())
 
@@ -231,6 +232,7 @@ def test_deliver_does_not_grant_checkpoint_when_delivery_mark_loses(
         ),
     )
     monkeypatch.setattr(render, "publication_already_delivered", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(render, "publication_pending_head_mismatch", lambda *_args, **_kwargs: False)
 
     result = render.handler({**_event(action="apply"), "publish_pending_github_pr": True}, object())
 
@@ -244,6 +246,7 @@ def test_deliver_is_idempotent_when_already_delivered(monkeypatch: pytest.Monkey
     github = CommentClient()
     calls = _patch_render_env(monkeypatch, github)
     monkeypatch.setattr(render, "publication_already_delivered", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(render, "publication_pending_head_mismatch", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(render, "load_delivered_publication_bundle", lambda *_args, **_kwargs: None)
 
     result = render.handler({**_event(), "publish_pending_github_pr": True}, object())
@@ -369,11 +372,20 @@ class _InMemoryPublicationStore:
             row = store.pending.get(run_id)
             if not row:
                 return False
+            if not store.delivered.get(run_id):
+                return False
+            return row.get("commit_hash") == commit_hash.lower()
+
+        def _head_mismatch(run_id: str, *, commit_hash: str) -> bool:
+            row = store.pending.get(run_id)
+            if not row:
+                return False
             if store.delivered.get(run_id):
-                return True
+                return False
             return row.get("commit_hash") != commit_hash.lower()
 
         monkeypatch.setattr(pub, "publication_already_delivered", _already_delivered)
+        monkeypatch.setattr(pub, "publication_pending_head_mismatch", _head_mismatch)
 
         def _load_pending(run_id: str, event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
             pending = _get(run_id)
@@ -397,6 +409,7 @@ class _InMemoryPublicationStore:
 
         monkeypatch.setattr(pub, "complete_publication_delivery", _complete)
         monkeypatch.setattr(render, "publication_already_delivered", _already_delivered)
+        monkeypatch.setattr(render, "publication_pending_head_mismatch", _head_mismatch)
         monkeypatch.setattr(render, "load_pending_for_delivery", _load_pending)
         monkeypatch.setattr(render, "complete_publication_delivery", _complete)
         monkeypatch.setattr(pub, "publication_checkpoint_credit_recorded", lambda run_id, *, commit_hash: bool(
@@ -583,10 +596,14 @@ def test_idempotent_delivery_grants_checkpoint_credit_after_interrupted_grant(
         "action": "apply",
         "outcomes": _event(action="apply")["outcomes"],
         "skipped": [],
-        "event_snapshot": _event(action="apply"),
+        "event_snapshot": {
+            **_event(action="apply"),
+            "webhook_info": {**_event()["webhook_info"], "pipeline": "core", "pipeline_step_index": 1},
+        },
     }
 
     monkeypatch.setattr(render, "publication_already_delivered", lambda *_a, **_k: True)
+    monkeypatch.setattr(render, "publication_pending_head_mismatch", lambda *_a, **_k: False)
     monkeypatch.setattr(
         render,
         "load_delivered_publication_bundle",
