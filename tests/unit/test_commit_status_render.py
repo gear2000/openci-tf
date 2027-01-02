@@ -186,7 +186,7 @@ def test_a_stopped_run_reports_only_the_folders_it_started(
 ) -> None:
     """The map breaks on its first folder. Only the recorded submission shows that infra/b started."""
     _add_pipeline(flow)
-    flow.read_run.broken_states = {"NormalizeFolderOutcome"}
+    flow.read_run.broken_loop_after = "infra/a"
     submission = {"execution_id": "exec-b"}
     monkeypatch.setattr(
         run_registry, "get_folder_submission", lambda _run, folder, _attempt: submission if folder == "infra/b" else None
@@ -200,6 +200,6 @@ def test_a_stopped_run_reports_only_the_folders_it_started(
     else:
         flow.comment("tf plan pipeline main" if start == "pipeline" else "tf plan infra/a,infra/b,infra/busy")
 
-    assert _run_to_delivery(flow, definition) == "PipelineFailed"
-    assert "RunFolders" in flow.read_run.path
+    assert _run_to_delivery(flow, definition) == "RunFailed"
+    assert "RunFoldersTogether" in flow.read_run.path
     assert _states(github) == {"openci-tf/plan: infra/a": "error", "openci-tf/plan: infra/b": "error"}

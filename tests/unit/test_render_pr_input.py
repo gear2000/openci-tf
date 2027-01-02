@@ -12,6 +12,7 @@ from typing import Any
 import boto3
 import pytest
 
+from src.domain.engine.execution_id import compose_execution_id
 from src.services.render import handler as render_handler
 from src.services.resolve import validate_and_resolve
 from tests.helpers.asl_reachability import render_read_outer_definition
@@ -21,7 +22,7 @@ _ACCOUNT = "123456789012"
 _RUN_ID = "1800000000500.782994e3"
 _EXECUTION_ARN = f"arn:aws:states:us-east-1:{_ACCOUNT}:execution:openci-tf:{_RUN_ID}"
 _CHILD_OUTPUT = {
-    "exec_id": "child-exec-1",
+    "exec_id": compose_execution_id(_RUN_ID, "infra/a", 0),
     "succeeded": True,
     "pointers": {"plan_metadata": "s3://tmp-bucket/plan-metadata.json"},
     "attempt": 0,
@@ -123,7 +124,7 @@ def _is_true(rule: dict[str, Any], state: dict[str, Any]) -> bool:
 
 
 class _ReadRun:
-    """Walk the rendered state machine and stop at the input of RenderPR.
+    """Walk the rendered state machine and stop at the input of SaveResultAndUnlock.
 
     Resolve and the folder normalizer are the real handlers. The placeholder and
     the child run answer without doing anything.
@@ -143,7 +144,7 @@ class _ReadRun:
                 )
                 continue
             payload = _fill(state["Parameters"], value, context) if "Parameters" in state else value
-            if name == "RenderPR":
+            if name == "SaveResultAndUnlock":
                 self.render_pr_input = payload
                 return value
             # Step Functions carries JSON, so a tuple or an int key would not survive.
@@ -187,7 +188,7 @@ class _ReadRun:
         assert state["Type"] == "Task", (name, state["Type"])
         if state["Resource"].startswith("arn:aws:states:::states:startExecution.sync"):
             return {"Status": "SUCCEEDED", "Output": _CHILD_OUTPUT}
-        if name == "ValidateAndResolve":
+        if name == "ResolveFoldersAndLock":
             return validate_and_resolve.handler(payload, None)
         if payload.get("placeholder") is True:
             return {"placeholder_rendered": True}
@@ -218,7 +219,7 @@ def test_render_pr_input_for_a_one_folder_plan(
 
     run.walk(
         render_read_outer_definition()["States"],
-        "ValidateAndResolve",
+        "ResolveFoldersAndLock",
         {
             "run_id": _RUN_ID,
             "webhook_info": _WEBHOOK_INFO,
@@ -247,7 +248,7 @@ def test_render_pr_input_for_a_one_folder_plan(
             {
                 "folder": "infra/a",
                 "account_id": _ACCOUNT,
-                "execution_id": "child-exec-1",
+                "execution_id": _CHILD_OUTPUT["exec_id"],
                 "output": _CHILD_OUTPUT,
                 "step_index": 0,
             }

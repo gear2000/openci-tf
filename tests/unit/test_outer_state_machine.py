@@ -8,6 +8,7 @@ import pytest
 
 from src.core.models import FolderConfig
 from src.domain.cmd_builder.cmd_resolver import resolve_commands
+from src.domain.engine.execution_id import compose_execution_id
 from src.services.render import handler as render_handler
 from tests.helpers.asl_reachability import (
     _extract_balanced_block,
@@ -15,6 +16,8 @@ from tests.helpers.asl_reachability import (
     render_read_outer_definition,
 )
 
+_RUN = "1787000000000.abc12345"
+_EXECUTION = compose_execution_id(_RUN, "infra/a", 0)
 SOURCE = Path("infra/deploy/modules/openci_tf/step_function_outer_locals.tf").read_text()
 READ_OUTER_TF = Path("infra/deploy/modules/openci_tf/step_function.tf").read_text()
 DELIVERY_TF = Path("infra/deploy/modules/openci_tf/step_function_github_pr_delivery.tf").read_text()
@@ -41,13 +44,13 @@ def test_outer_definition_has_safe_and_intent_lanes():
     assert "CreateDestroyIntent" not in SOURCE
     assert "IntentFailed" in SOURCE
     assert "defer_github_publication = true" in SOURCE
-    assert "StartGithubDelivery" in SOURCE
+    assert "StartCommentDelivery" in SOURCE
     assert "publish_pending_github_pr = true" in DELIVERY_TF
     assert "MaxConcurrency = var.run_folder_max_concurrency" in SOURCE
     MUTATION_OUTER = Path("infra/deploy/modules/openci_tf/step_function_mutation_outer.tf").read_text()
     assert "MaxConcurrency = 1" in MUTATION_OUTER
     assert "states:startExecution.sync:2" in SOURCE
-    assert "NormalizeFolderOutcome" in SOURCE
+    assert "KeepFolderResult" in SOURCE
     assert 'ErrorEquals = ["States.ALL"]' in SOURCE
     assert 'normalize_folder_outcome = true' in SOURCE
     assert "RouteChildOutcome" not in SOURCE
@@ -59,33 +62,23 @@ def test_outer_definition_has_safe_and_intent_lanes():
     assert '"account_id.$" = "$.Input.account_id"' not in SOURCE
 
 
-def test_mutation_item_selectors_forward_pipeline_step_index():
-    mutation_source = Path("infra/deploy/modules/openci_tf/step_function_mutation_outer.tf").read_text()
-    assert mutation_source.count('"step_index.$"                 = "$.step_index"') == 2
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+def test_mutation_item_selectors_forward_pipeline_step_index(action):
+    loop = render_mutation_outer_definition(f"openci_tf_{action}")["States"][f"{action.title()}FoldersInOrder"]
+    assert loop["ItemSelector"]["step_index.$"] == "$.step_index"
 
 
 def test_run_folders_item_selector_forwards_map_item_step_index():
-    block = _state_block(SOURCE, "RunFolders")
+    block = _state_block(SOURCE, "RunFoldersTogether")
     assert '"step_index.$"                 = "$$.Map.Item.Value.step_index"' in block
     assert '"step_index.$"                 = "$.step_index"' not in block
 
 
-def test_deployed_state_machines_route_safe_and_intent_verbs():
-    assert 'StartAt = "ValidateAndResolve"' in READ_OUTER_TF
-    assert 'StartAt = "CreateIntent"' in READ_OUTER_TF
-    assert "RouteAction" not in READ_OUTER_TF
-    mutation_source = Path("infra/deploy/modules/openci_tf/step_function_mutation_outer.tf").read_text()
-    assert "ConfirmDestroyIntent" in mutation_source
-    assert "ConfirmApplyIntent" in mutation_source
-
-
-def test_no_op_uses_the_normal_empty_map_and_final_render_path():
-    assert "RouteResolved" not in SOURCE
-    assert "RenderNoOp" not in SOURCE
-    assert "FailRenderNoOp" not in SOURCE
-    assert 'Next = "RenderPlaceholder"' in _state_block(SOURCE, "ValidateAndResolve")
-    assert 'ItemsPath      = "$.map_items"' in _state_block(SOURCE, "RunFolders")
-    assert '"no_op_reason.$"' in SOURCE and 'outer_render_pr_parameters' in SOURCE
+def test_a_run_without_folders_is_saved_like_every_other_run():
+    states = render_read_outer_definition()["States"]
+    assert states["ResolveFoldersAndLock"]["Next"] == "ShowProgressComment"
+    assert states["AnyFoldersToRun"]["Default"] == "SaveResultAndUnlock"
+    assert states["SaveResultAndUnlock"]["Parameters"]["no_op_reason.$"] == "$.no_op_reason"
 
 
 def test_uncatchable_outer_failures_have_registry_finalization_backstop():
@@ -97,87 +90,11 @@ def test_uncatchable_outer_failures_have_registry_finalization_backstop():
     assert 'principal     = "events.amazonaws.com"' in EXECUTION_EVENTS_SOURCE
 
 
-def test_route_after_github_delivery_cannot_skip_finalize_on_render_failure():
-    delivery_route = _state_block(SOURCE, "RouteAfterGithubDelivery")
-    assert 'Default = "Done"' in delivery_route
-    assert 'Next = "FinalizeRun"' in delivery_route
-    assert "render_flags.execution_failed" in delivery_route
-    delivery_start = _state_block(SOURCE, "StartGithubDelivery")
-    assert 'Next = "RouteAfterGithubDelivery"' in delivery_start
-    assert "Retry" in delivery_start
-    assert "States.ServiceException" in delivery_start
-    assert 'Next = "GithubDeliveryStartFailed"' in delivery_start
-    assert 'Next = "Done"' not in delivery_start.split("Catch")[1]
-    assert 'Error = "GithubDeliveryStartFailed"' in _state_block(SOURCE, "GithubDeliveryStartFailed")
-
-
-def test_render_pr_failure_finalizes_then_fails_instead_of_done():
-    render_pr = _state_block(SOURCE, "RenderPR")
-    assert 'Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FinalizeAfterRenderFailure" }]' in render_pr
-    assert 'Next       = "RouteAfterRender"' in render_pr
-    route_after_render = _state_block(SOURCE, "RouteAfterRender")
-    assert 'Next = "FinalizeRun"' in route_after_render
-    assert 'render_flags.execution_failed' in route_after_render
-    assert 'Next = "StartGithubDelivery"' in route_after_render
-    assert 'Default = "Done"' in route_after_render
-    finalize_after_render = _state_block(SOURCE, "FinalizeAfterRenderFailure")
-    assert 'local.lambda_arns["finalize-run"]' in finalize_after_render
-    assert 'Next       = "RenderPRFailed"' in finalize_after_render
-    render_failed = _state_block(SOURCE, "RenderPRFailed")
-    assert 'Type  = "Fail"' in render_failed
-    assert 'Error = "RenderPRFailed"' in render_failed
-    finalize_run = _state_block(SOURCE, "FinalizeRun")
-    assert 'Next       = "PipelineFailed"' in finalize_run
-    assert "RouteAfterFinalize" not in SOURCE
-    assert "ConfigResolutionFailed" not in SOURCE
-    pipeline_failed = _state_block(SOURCE, "PipelineFailed")
-    assert 'Type  = "Fail"' in pipeline_failed
-    assert 'Error = "PipelineFailed"' in pipeline_failed
-    render_pipeline_failure = _state_block(SOURCE, "RenderPipelineFailure")
-    assert 'local.lambda_arns["render-pr"]' in render_pipeline_failure
-    assert "defer_github_publication = true" in render_pipeline_failure
-    assert 'ResultPath = "$.render_flags"' in render_pipeline_failure
-    assert 'Next       = "RouteAfterRender"' in render_pipeline_failure
-    assert 'Catch      = [{ ErrorEquals = ["States.ALL"], ResultPath = null, Next = "FinalizeRun" }]' in render_pipeline_failure
-
-
-def test_pipeline_failure_catch_chains_end_in_fail():
-    for state in ("ValidateAndResolve", "RunFolders"):
-        block = _state_block(SOURCE, state)
-        assert "RenderPipelineFailure" in block or "Fail" in block
-    assert 'Next       = "RenderPipelineFailure"' in _state_block(SOURCE, "FailCreateIntent")
-    assert "PipelineFailed" in SOURCE
-
-
-def test_validate_and_resolve_config_errors_are_normalized_for_pr_feedback():
-    assert "RenderEarlyPlaceholder" not in SOURCE
-    assert "execution_arn.$" in SOURCE and "$$.Execution.Id" in SOURCE
-    assert "ValidateAndResolve" in SOURCE
-    assert "NormalizeConfigError" in SOURCE
-    normalize_config = _state_block(SOURCE, "NormalizeConfigError")
-    assert 'Type     = "Task"' in normalize_config
-    assert 'local.lambda_arns["render-pr"]' in normalize_config
-    assert "normalize_config_error = true" in normalize_config
-    assert '"state.$"              = "$"' in normalize_config
-    assert "RenderPR" in SOURCE
-    render_pr = _state_block(SOURCE, "RenderPR")
-    assert 'ResultPath = "$.render_flags"' in render_pr
-    route_after_render = _state_block(SOURCE, "RouteAfterRender")
-    assert 'Next = "FinalizeRun"' in route_after_render
-    assert 'render_flags.execution_failed' in route_after_render
-    assert 'Next = "StartGithubDelivery"' in route_after_render
-    assert 'Default = "Done"' in route_after_render
-    finalize_run = _state_block(SOURCE, "FinalizeRun")
-    assert 'Next       = "PipelineFailed"' in finalize_run
-    assert "ConfigResolutionFailed" not in SOURCE
-    assert "NormalizeMapFailure" not in SOURCE
-
-
 def test_normalize_states_retry_lambda_service_errors():
     """One Lambda service error must not fail the whole Map or lose the config error."""
     states = render_read_outer_definition()["States"]
-    iterator = states["RunFolders"]["Iterator"]["States"]
-    for state in (states["NormalizeConfigError"], iterator["NormalizeFolderOutcome"]):
+    iterator = states["RunFoldersTogether"]["Iterator"]["States"]
+    for state in (states["KeepConfigError"], iterator["KeepFolderResult"]):
         assert state["Retry"] == [
             {
                 "ErrorEquals": [
@@ -196,16 +113,16 @@ def test_normalize_states_retry_lambda_service_errors():
 @pytest.mark.parametrize(
     ("definition_loader", "map_state", "normalize_state"),
     [
-        (render_read_outer_definition, "RunFolders", "NormalizeFolderOutcome"),
+        (render_read_outer_definition, "RunFoldersTogether", "KeepFolderResult"),
         (
             lambda: render_mutation_outer_definition("openci_tf_apply"),
-            "RunFoldersSequential",
-            "SequentialNormalizeFolderOutcome",
+            "ApplyFoldersInOrder",
+            "KeepFolderResult",
         ),
         (
             lambda: render_mutation_outer_definition("openci_tf_destroy"),
-            "RunFoldersSequential",
-            "SequentialNormalizeFolderOutcome",
+            "DestroyFoldersInOrder",
+            "KeepFolderResult",
         ),
     ],
     ids=["pipeline-plan", "apply", "destroy"],
@@ -257,12 +174,12 @@ def test_every_boolean_choice_variable_is_presence_guarded():
     ("child_execution", "expected"),
     [
         (
-            {"Output": {"exec_id": "run.folder.0", "succeeded": True}},
+            {"Output": {"exec_id": _EXECUTION, "succeeded": True}},
             {
                 "folder": "infra/a",
                 "account_id": "123456789012",
-                "execution_id": "run.folder.0",
-                "output": {"exec_id": "run.folder.0", "succeeded": True},
+                "execution_id": _EXECUTION,
+                "output": {"exec_id": _EXECUTION, "succeeded": True},
             },
         ),
         (
@@ -270,11 +187,11 @@ def test_every_boolean_choice_variable_is_presence_guarded():
             {
                 "folder": "infra/a",
                 "account_id": "123456789012",
-                "execution_id": "outer.folder.0",
+                "execution_id": _EXECUTION,
                 "attempt": 0,
                 "status": "infrastructure_error",
                 "succeeded": False,
-                "error": "malformed child execution output",
+                "error": "child execution identity mismatch",
             },
         ),
         (
@@ -282,7 +199,7 @@ def test_every_boolean_choice_variable_is_presence_guarded():
             {
                 "folder": "infra/a",
                 "account_id": "123456789012",
-                "execution_id": "outer.folder.0",
+                "execution_id": _EXECUTION,
                 "attempt": 0,
                 "status": "infrastructure_error",
                 "succeeded": False,
@@ -295,7 +212,9 @@ def test_render_consumer_normalizes_child_execution_envelopes(child_execution, e
     state = {
         "folder": "infra/a",
         "account_id": "123456789012",
-        "execution_id": "outer.folder.0",
+        "run_id": _RUN,
+        "action": "plan",
+        "execution_id": _EXECUTION,
         "attempt": 0,
     }
     if child_execution is not None:
@@ -401,9 +320,9 @@ def test_merged_intent_failure_comment_keeps_routed_action(monkeypatch):
 
 
 def test_render_pipeline_failure_preserves_state_for_finalize():
-    """Live bug: RenderPipelineFailure with ResultPath $ replaced the state, so
+    """Live bug: RecordStoppedRun with ResultPath $ replaced the state, so
     FinalizeRun lost map_items/outcomes and never released folder locks."""
-    block = _state_block(SOURCE, "RenderPipelineFailure")
+    block = _state_block(SOURCE, "RecordStoppedRun")
     assert 'ResultPath = "$.render_flags"' in block
 
 

@@ -178,11 +178,12 @@ For mutation lanes it uses `<poweruser_role_name>` instead.
 
 When the engine writes a folder's result, S3 sends an event to a small Lambda.
 An event that arrives in time normally ends the folder's wait early. Otherwise
-the next look finds the result, if it comes before the run's deadline. The
+the next look finds the result, if it was written before the run's deadline. The
 optional key `poll_seconds` in `.openci_tf/config.yaml` sets the seconds between
 two looks for every command of the folder. It is a whole number from 15 to 45,
 and the default is 30. When a longer wait would reach the deadline, the run
-waits 30 seconds instead.
+waits 30 seconds instead. The last wait ends at the deadline. The last look
+accepts a result that was written in time and ignores a later one.
 
 A plan of 1,800 seconds also needs `execution_target: codebuild`, because the
 default target, Lambda, stops after at most 900 seconds:

@@ -7,7 +7,7 @@ from typing import Any
 
 
 def collect_task_parameters(state: dict[str, Any], *, mutation: bool) -> dict[str, Any]:
-    """Mirror lane-specialized Collect task parameters after ProbeDone."""
+    """Mirror lane-specialized Collect task parameters after LookForResult."""
     result = state["probe"]
     params = {
         "exec_id": result["exec_id"],
@@ -57,7 +57,7 @@ def resolve_task_parameters(parameters: dict[str, object], state: dict[str, obje
 
 
 def route_after_placeholder_failure(action: str) -> str:
-    """Mirror RenderPlaceholder catch routing for mutation concurrency."""
+    """Mirror ShowProgressComment catch routing for mutation concurrency."""
     if action in {"apply", "destroy"}:
-        return "RunFoldersSequential"
-    return "NextStep"
+        return f"{action.title()}FoldersInOrder"
+    return "AnyFoldersToRun"

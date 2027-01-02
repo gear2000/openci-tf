@@ -95,7 +95,12 @@ def registry(monkeypatch: pytest.MonkeyPatch, stored: FakeS3) -> dict[tuple[str,
     monkeypatch.setattr(run_registry, "get_run_busy_folder", lambda _run: {})
     monkeypatch.setattr(run_registry, "list_folder_records", lambda run: [row for key, row in rows.items() if key[0] == run])
     monkeypatch.setattr(run_registry, "get_run", lambda _run: {})
-    monkeypatch.setattr(run_registry, "get_folder_submission", lambda *_: None)
+    for module in (run_registry, run_registry.folders):
+        monkeypatch.setattr(module, "get_folder_submission", lambda *_: None)
+        monkeypatch.setattr(
+            module, "get_folder_attempt",
+            lambda run, folder, attempt: row if (row := rows.get((run, folder))) and row.get("attempt", 0) == attempt else None,
+        )
     monkeypatch.setattr(run_registry, "put_folder_record", lambda **row: rows.update({("posted", row["folder"]): row}))
     monkeypatch.setattr(run_registry, "update_run_status", lambda *_, **__: None)
     monkeypatch.setattr(run_registry, "mark_pipeline_checkpoint_succeeded", lambda *_, **__: None)
@@ -241,6 +246,7 @@ def test_what_collect_commits_is_what_the_comment_accepts(
     }, None)
     outcome = render.handler({"normalize_folder_outcome": True, "state": {
         "folder": "infra/a", "account_id": ACCOUNT, "execution_id": run.execution_id, "attempt": attempt, "step_index": 1,
+        "run_id": _RUN, "action": action, "repo_name": REPO, "commit_hash": HEAD_SHA, "source_plan_run_id": _SOURCE_RUN,
         "child_execution": {"Output": output},
     }}, None)
     if changed:

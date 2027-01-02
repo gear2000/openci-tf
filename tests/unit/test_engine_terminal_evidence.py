@@ -208,7 +208,7 @@ def test_rendered_collect_receives_bounded_step_failure_not_stripped_steps(
         "pipeline_plan_focus": False,
         "probe": probe,
     }
-    parameters = load_rendered_run_folder_definition("read")["States"]["Collect"]["Parameters"]
+    parameters = load_rendered_run_folder_definition("read")["States"]["SaveFolderEvidence"]["Parameters"]
     collect_event = resolve_task_parameters(parameters, inner_state)
     assert collect_event["steps"] == probe["steps"]
     assert collect_event["step_failure"] == probe["step_failure"]
@@ -264,7 +264,7 @@ def test_rendered_collect_receives_bounded_step_failure_not_stripped_steps(
     summary = collect.handler(collect_event, object())
     assert summary["error"] == "Error: Saved plan is stale"
     assert persisted[0]["outcome"]["error"] == "Error: Saved plan is stale"
-    mutation_parameters = load_rendered_run_folder_definition("apply")["States"]["CollectMutation"]["Parameters"]
+    mutation_parameters = load_rendered_run_folder_definition("apply")["States"]["SaveFolderEvidence"]["Parameters"]
     mutation_event = resolve_task_parameters(
         mutation_parameters,
         {**inner_state, "action": "apply", "source_plan_run_id": "plan-run"},

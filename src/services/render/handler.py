@@ -19,6 +19,7 @@ from src.core.terminal_evidence import redact_and_bound_terminal_evidence
 from src.domain.command.grammar import pipeline_plan_command
 from src.domain.engine.artifact_limits import (
     ALLOWED_ARTIFACT_CONTENT_TYPES,
+    MAX_MANIFEST_BYTES,
     MAX_ARTIFACT_BYTES,
 )
 from src.domain.engine.execution_id import compose_execution_id
@@ -60,12 +61,14 @@ from src.domain.intent.models import intent_record_matches_current_request
 from src.domain.locks import run_lock
 from src.domain.run.outcome import is_config_failure, normalize_map_outcome as _outcome
 from src.domain.engine.summary import (
-    build_outer_map_outcome,
+    build_keep_folder_map_outcome,
     validate_outer_map_outcome,
 )
 from src.platform.aws.intent_registry import get_intent_record
 from src.domain.engine.artifact_paths import pr_pointer_key
-from src.platform.aws.s3 import UNVERIFIED_TEXT, list_text_prefix
+from src.platform.aws.run_registry import FolderEvidence
+from src.platform.aws.run_registry.step_index import registry_step_index_from_state
+from src.platform.aws.s3 import UNVERIFIED_TEXT, get_bounded_json, list_text_prefix
 from src.platform.aws.ssm import get_commit_status_token, get_github_token
 from src.services.commit_status import CommitStatusPublisher
 from src.platform.github.client import GitHubClient, comment_url, delivery_github_error_mapping
@@ -93,6 +96,7 @@ from src.services.render.artifact_access import (
     _scoped_pr_context,
     _unexpired_checksums,
     _verified_manifest,
+    _s3_bucket_key,
 )
 from src.services.render.comments import (
     _delete_and_repost,
@@ -120,9 +124,11 @@ from src.services.render.publication import (
     bounded_event_snapshot,
     complete_publication_delivery,
     deferred_render_handler_output,
+    find_saved_publication,
     load_delivered_publication_bundle,
     load_pending_for_delivery,
     publication_already_delivered,
+    publication_pending_head_mismatch,
     publication_checkpoint_credit_recorded,
     publication_ref_url,
     pull_request_url,
@@ -135,15 +141,16 @@ from src.services.render.registry_update import (
     grant_pipeline_checkpoint_from_publication_bundle,
     _load_folder_evidence,
     _load_folder_rows,
-    _persist_terminal_job_result,
     _pipeline_progress,
     _recorded_stop_reason,
     _resolve_run_id,
     _run_drift_detected as _registry_run_drift_detected,
     _terminalize_run_registry,
+    _run_terminal_status,
     _terminal_status,
     _update_run_registry,
 )
+from src.services.render.run_outcome import finished_run_cause, stopped_run_cause
 from src.services.mutation_comment import MutationComment
 from src.services.unmerged_apply import UnmergedApplyLookup
 
@@ -1182,6 +1189,7 @@ def _complete_deferred_github_publication(
     outcomes: list[dict[str, Any]],
     skipped: list[dict[str, Any]],
     execution_failed: bool,
+    outcome_cause: str,
     statuses_delivered: bool,
     unmerged: dict[str, UnmergedApply] | None = None,
     deferred_lock_releases: list[tuple[Any, str, dict[str, Any], dict[str, Any]]] | None = None,
@@ -1204,6 +1212,12 @@ def _complete_deferred_github_publication(
     )
     if terminal_override is not None:
         terminal = terminal_override
+    work_flags = deferred_render_handler_output(
+        execution_failed=execution_failed,
+        outcome_cause=outcome_cause,
+        error=error,
+        blocked=blocked,
+    )
     save_publication_bundle(
         repo_name=repo,
         run_id=run_id,
@@ -1212,6 +1226,8 @@ def _complete_deferred_github_publication(
             "version": 1,
             "terminal": terminal,
             "execution_failed": execution_failed,
+            # A save that loses its reply is finished from this copy, with the same outcome.
+            "work_flags": work_flags,
             "action": action,
             "steps": delivery.steps,
             "outcomes": outcomes,
@@ -1238,11 +1254,10 @@ def _complete_deferred_github_publication(
         "render deferred github publication",
         extra={"run_id": run_id, "action": action, "terminal": terminal},
     )
-    return deferred_render_handler_output(
-        execution_failed=execution_failed,
-        error=error,
-        blocked=blocked,
-    )
+    return work_flags
+
+
+_NO_OP_CAUSE = "No folder needed a run."
 
 
 def _render_no_op(event: dict[str, Any], reason: str) -> dict[str, Any]:
@@ -1299,15 +1314,17 @@ def _render_no_op(event: dict[str, Any], reason: str) -> dict[str, Any]:
                 outcomes=outcomes,
                 skipped=skipped,
                 execution_failed=False,
+                outcome_cause=_NO_OP_CAUSE,
                 statuses_delivered=True,
                 release_all_locks=True,
+                terminal_override="succeeded",
             )
             return {**deferred, "no_op": True, "no_op_reason": reason}
-    if defer_publication:
-        raise ValueError("defer_github_publication requires a pull request target")
-    _update_run_registry(event, outcomes, action, skipped=skipped)
+    _update_run_registry(event, outcomes, action, skipped=skipped, terminal_override="succeeded")
     return {
         "execution_failed": False,
+        "registry_only": not _uses_github_pr(event),
+        "outcome_cause": _NO_OP_CAUSE,
         "rendered": True,
         "no_op": True,
         "no_op_reason": reason,
@@ -1674,7 +1691,71 @@ def _publish_stopped_statuses(event: dict[str, Any], action: str, rows: list[dic
             statuses.publish_stopped(folder)
 
 
+_STOPPED_RUN_FIELDS = (
+    "pipeline_failure",
+    "webhook_info",
+    "settings",
+    "action",
+    "run_id",
+    "notification_target",
+    "folders",
+    "all_flag",
+    "affected_flag",
+    "step_index",
+    "requested_comment_id",
+    "requested_comment_body",
+    "intent_comment_id",
+    "consumed_confirm_token",
+    "confirm_token",
+)
+
+
+def _stopped_run_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Pick what a stopped run has reached so far. A request refused at the start has no approval fields."""
+    state = _normalization_state(event, "stopped run")
+    return {
+        **{name: state[name] for name in _STOPPED_RUN_FIELDS if name in state},
+        "defer_github_publication": event.get("defer_github_publication") is True,
+        "execution_arn": event.get("execution_arn"),
+    }
+
+
+def _stopped_folder_evidence(event: dict[str, Any], failed_step: str) -> list[FolderEvidence]:
+    """Read what each folder of a stopped run left behind, in run order. Empty when it is not readable."""
+    if not folders_started(failed_step) or not os.environ.get("RUN_REGISTRY_TABLE_NAME"):
+        return []
+    from src.platform.aws.run_registry import get_latest_folder_evidence
+
+    run_id = _resolve_run_id(event)
+    try:
+        return [
+            get_latest_folder_evidence(run_id, folder)
+            for folder in event.get("folders") or []
+            if isinstance(folder, str)
+        ]
+    except (BotoCoreError, ClientError) as error:
+        logger.warning("folder evidence not read: %s", type(error).__name__, extra={"run_id": run_id})
+        return []
+
+
+def _close_lost_folders(event: dict[str, Any], run_id: str, evidence: list[FolderEvidence]) -> None:
+    """Record each folder that was sent and never answered as unknown. An unstarted folder gets no row."""
+    from src.platform.aws.run_registry import record_lost_folder_result
+
+    step_index = registry_step_index_from_state(event.get("step_index"))
+    for item in evidence:
+        if item.lost:
+            record_lost_folder_result(run_id, item, step_index=step_index)
+
+
+def _release_run_locks(run_id: str) -> None:
+    table = cast(Any, boto3.resource("dynamodb")).Table(os.environ["LOCKS_TABLE_NAME"])
+    run_lock.release_all(table, run_id)
+
+
 def _render_pipeline_failure(event: dict[str, Any]) -> dict[str, Any]:
+    if event.get("record_stopped_run") is True:
+        event = _stopped_run_event(event)
     event = _event_with_recovered_intent_metadata(event)
     run_id = _resolve_run_id(event)
     defer_publication = event.get("defer_github_publication") is True
@@ -1701,6 +1782,8 @@ def _render_pipeline_failure(event: dict[str, Any]) -> dict[str, Any]:
     skipped_items = [item for item in event.get("skipped", []) if isinstance(item, dict)]
     safe_error = failure_label
     statuses_delivered = True
+    evidence = _stopped_folder_evidence(event, failed_step)
+    outcome_cause = stopped_run_cause(failure, evidence)
     if _uses_github_pr(event):
         webhook = event["webhook_info"]
         repo, pr = webhook["repo_name"], webhook["pr_number"]
@@ -1708,7 +1791,11 @@ def _render_pipeline_failure(event: dict[str, Any]) -> dict[str, Any]:
         token = get_github_token(event["settings"]["ssm_openci_tf_github_token"])
         client = GitHubClient(token)
         delivery = GitHubDelivery(record=defer_publication)
+        newest = {item.folder: item.attempt for item in evidence}
         rows = _load_folder_rows(event)
+        if rows is not None:
+            # The row of an older attempt says nothing about the newer one that was sent.
+            rows = [row for row in rows if int(row.get("attempt") or 0) >= newest.get(str(row.get("folder")), 0)]
         stop_reason = _recorded_stop_reason(event)
         safe_error = _post_run_failure(
             client,
@@ -1752,6 +1839,7 @@ def _render_pipeline_failure(event: dict[str, Any]) -> dict[str, Any]:
         if defer_publication:
             if not isinstance(commit_hash, str) or len(commit_hash) != 40:
                 raise ValueError("commit_hash is required for deferred publication")
+            _close_lost_folders(event, run_id, evidence)
             deferred = _complete_deferred_github_publication(
                 event,
                 repo=repo,
@@ -1763,6 +1851,7 @@ def _render_pipeline_failure(event: dict[str, Any]) -> dict[str, Any]:
                 outcomes=outcomes,
                 skipped=skipped_items,
                 execution_failed=True,
+                outcome_cause=outcome_cause,
                 statuses_delivered=statuses_delivered,
                 release_all_locks=True,
                 terminal_override="failed",
@@ -1774,8 +1863,77 @@ def _render_pipeline_failure(event: dict[str, Any]) -> dict[str, Any]:
                 "failed_step": failed_step,
             }
     if defer_publication:
-        raise ValueError("defer_github_publication requires a pull request target")
+        # Nobody waits for a comment, so the registry alone closes this run.
+        from src.services.render.registry_update import _terminalize_run_registry
+
+        _close_lost_folders(event, run_id, evidence)
+        _terminalize_run_registry(event, outcomes, event_action, "failed", skipped=skipped_items)
+        _release_run_locks(run_id)
+        return {
+            "execution_failed": True,
+            "registry_only": True,
+            "rendered": True,
+            "outcome_cause": outcome_cause,
+            "failed_step": failed_step,
+        }
     return {"pipeline_failure_rendered": True, "failed_step": failed_step}
+
+
+def _unsaved_outcome_cause(event: dict[str, Any]) -> str:
+    """Say how the work itself ended, for a run whose result may not be saved."""
+    failure = event.get("pipeline_failure") or {}
+    failed_step = str(failure.get("failed_step") or "")
+    if failed_step != "RenderPR":
+        return stopped_run_cause(failure, _stopped_folder_evidence(event, failed_step))
+    outcomes = [_outcome(item) for item in event.get("outcomes") or []]
+    skipped = [item for item in event.get("skipped") or [] if isinstance(item, dict)]
+    blocked = _run_is_blocked(_run_terminal_status(event, outcomes, skipped), outcomes)
+    return finished_run_cause(event, outcomes, skipped, blocked=blocked)
+
+
+def _recover_saved_result(event: dict[str, Any]) -> dict[str, Any]:
+    """Decide what a failed save left behind, and finish it when the result is there.
+
+    ``saved`` returns the original outcome. ``absent`` is certain that nothing was saved.
+    ``uncertain`` covers everything that cannot be read or that contradicts the run.
+    Nothing here repeats a command or replaces a saved result. The first cause is always returned.
+    """
+    from src.platform.aws.run_registry import get_run, update_run_status
+
+    event = _normalization_state(event, "saved result recovery")
+    run_id = _resolve_run_id(event)
+    first_cause = _unsaved_outcome_cause(event)
+    absent = {"recovery": "absent", "outcome_cause": first_cause}
+    uncertain = {"recovery": "uncertain", "outcome_cause": first_cause}
+    try:
+        if not _uses_github_pr(event):
+            status = str((get_run(run_id) or {}).get("status") or "")
+            if status not in {"succeeded", "failed", "skipped"}:
+                return absent
+            _release_run_locks(run_id)
+            return {
+                "recovery": "saved",
+                "registry_only": True,
+                "execution_failed": status != "succeeded",
+                "outcome_cause": f"The run was recorded as {status}.",
+                **({"blocked": True} if status == "skipped" else {}),
+            }
+        webhook = event["webhook_info"]
+        bundle = find_saved_publication(
+            run_id, repo_name=webhook["repo_name"], commit_hash=str(webhook.get("commit_hash") or "")
+        )
+        if bundle is None:
+            return absent
+        work_flags = bundle.get("work_flags")
+        if not isinstance(work_flags, dict) or type(work_flags.get("execution_failed")) is not bool:
+            return uncertain
+        # The write is refused when an interruption already closed the run with another status.
+        update_run_status(run_id, str(bundle["terminal"]))
+        _release_run_locks(run_id)
+    except (BotoCoreError, ClientError, ValueError, TypeError, KeyError) as error:
+        logger.warning("saved result not recovered: %s", type(error).__name__, extra={"run_id": run_id})
+        return uncertain
+    return {**work_flags, "recovery": "saved"}
 
 
 def _normalization_state(event: dict[str, Any], purpose: str) -> dict[str, Any]:
@@ -1785,60 +1943,24 @@ def _normalization_state(event: dict[str, Any], purpose: str) -> dict[str, Any]:
     return state
 
 
+def _saved_manifest(uri: str) -> dict[str, Any] | None:
+    """Read the manifest that a folder row points at. Only the run bucket can hold one."""
+    bucket, key = _s3_bucket_key(uri)
+    if bucket != os.environ["TMP_BUCKET_NAME"]:
+        return None
+    return get_bounded_json(bucket, key, MAX_MANIFEST_BYTES)
+
+
 def _normalize_folder_execution(event: dict[str, Any]) -> dict[str, object]:
-    """Collapse one nested execution envelope into a bounded Map outcome."""
-    state = _normalization_state(event, "folder outcome normalization")
-    folder = state["folder"]
-    account_id = state["account_id"]
-    execution_id = state["execution_id"]
-    attempt = state["attempt"]
-    step_index = state.get("step_index") if isinstance(state.get("step_index"), int) else None
-    if "child_execution" not in state:
-        outcome = build_outer_map_outcome(
-            folder=folder,
-            account_id=account_id,
-            execution_id=execution_id,
-            status="infrastructure_error",
-            succeeded=False,
-            error="nested execution failed",
-            attempt=attempt,
-            step_index=step_index,
-        )
-    elif isinstance(state["child_execution"], dict):
-        output = state["child_execution"].get("Output")
-        child_execution_id = output.get("exec_id") if isinstance(output, dict) else None
-        if isinstance(child_execution_id, str) and child_execution_id:
-            outcome = build_outer_map_outcome(
-                folder=folder,
-                account_id=account_id,
-                execution_id=child_execution_id,
-                output=output,
-                step_index=step_index,
-            )
-        else:
-            outcome = build_outer_map_outcome(
-                folder=folder,
-                account_id=account_id,
-                execution_id=execution_id,
-                status="infrastructure_error",
-                succeeded=False,
-                error="malformed child execution output",
-                attempt=attempt,
-                step_index=step_index,
-            )
-    else:
-        outcome = build_outer_map_outcome(
-            folder=folder,
-            account_id=account_id,
-            execution_id=execution_id,
-            status="infrastructure_error",
-            succeeded=False,
-            error="malformed child execution output",
-            attempt=attempt,
-            step_index=step_index,
-        )
-    validate_outer_map_outcome(outcome)
-    return outcome
+    """Check and shape one nested execution envelope as a bounded Map outcome."""
+    from src.platform.aws.run_registry import get_folder_attempt, get_folder_submission
+
+    return build_keep_folder_map_outcome(
+        _normalization_state(event, "folder outcome normalization"),
+        submission_lookup=get_folder_submission,
+        attempt_lookup=get_folder_attempt,
+        manifest_lookup=_saved_manifest,
+    )
 
 
 def _normalize_config_resolution_error(event: dict[str, Any]) -> dict[str, Any]:
@@ -1909,18 +2031,18 @@ def _finish_publication_checkpoint_credit(
     commit_hash: str,
     bundle: dict[str, Any],
 ) -> None:
-    """Grant pipeline checkpoint credit once per delivered bundle, including retried delivery steps."""
+    """Give a delivered pipeline step its credit once, and record it only when the credit is really there."""
     if publication_checkpoint_credit_recorded(run_id, commit_hash=commit_hash):
         return
-    outcomes = bundle.get("outcomes")
-    if not isinstance(outcomes, list):
-        outcomes = []
-    skipped_items = list(bundle.get("skipped") or [])
-    terminal = str(bundle.get("terminal") or _terminal_status(outcomes, skipped_items))
     action = str(bundle.get("action") or "plan")
-    if action not in {"apply", "destroy"} or terminal != "succeeded":
+    snapshot = bundle.get("event_snapshot")
+    webhook = snapshot.get("webhook_info") if isinstance(snapshot, dict) else None
+    pipeline_step = isinstance(webhook, dict) and webhook.get("pipeline") is not None
+    if action not in MUTATION_ACTIONS or bundle.get("terminal") != "succeeded" or not pipeline_step:
         return
-    grant_pipeline_checkpoint_from_publication_bundle(bundle, run_id=run_id)
+    if not grant_pipeline_checkpoint_from_publication_bundle(bundle, run_id=run_id):
+        # The comment is posted and the command is done. Only the next step has to wait for this.
+        raise RuntimeError("pipeline step credit was refused, so the next step cannot start yet")
     record_publication_checkpoint_credit(run_id, commit_hash=commit_hash)
 
 
@@ -1935,6 +2057,13 @@ def _deliver_pending_github_publication(event: dict[str, Any]) -> dict[str, Any]
     commit_hash = webhook.get("commit_hash") or ""
     if not isinstance(commit_hash, str) or len(commit_hash) != 40:
         raise ValueError("commit_hash is required for publication delivery")
+    if publication_pending_head_mismatch(run_id, commit_hash=commit_hash):
+        return {
+            "publication_delivered": False,
+            "rendered": False,
+            "stale": True,
+            "idempotent": True,
+        }
     if publication_already_delivered(run_id, commit_hash=commit_hash):
         loaded = load_delivered_publication_bundle(run_id, commit_hash=commit_hash)
         if loaded is not None:
@@ -2144,6 +2273,13 @@ def _replay_pending_github_publication(
     }
 
 
+def _run_is_blocked(terminal: str, outcomes: list[dict[str, Any]]) -> bool:
+    """Say whether a folder held by another run is the only reason that this run did not succeed."""
+    if terminal == "skipped":
+        return True
+    return bool(outcomes) and all(is_config_failure(item) and item.get("busy") for item in outcomes)
+
+
 def _release_folder_lock(
     table: Any, repo: str, event: dict[str, Any], outcome: dict[str, Any]
 ) -> None:
@@ -2165,7 +2301,9 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         return _normalize_config_resolution_error(event)
     if event.get("normalize_folder_outcome") is True:
         return _normalize_folder_execution(event)
-    if event.get("pipeline_failure"):
+    if event.get("recover_saved_result") is True:
+        return _recover_saved_result(event)
+    if event.get("record_stopped_run") is True or event.get("pipeline_failure"):
         return _render_pipeline_failure(event)
     if event.get("placeholder"):
         return _render_placeholder(event)
@@ -2197,11 +2335,14 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         for outcome in outcomes:
             _release_folder_lock(table, repo, event, outcome)
         _update_run_registry(event, outcomes, action, skipped=skipped_items)
-        terminal = _terminal_status(outcomes, skipped_items)
+        terminal = _run_terminal_status(event, outcomes, skipped_items)
+        blocked = _run_is_blocked(terminal, outcomes)
         return {
             "execution_failed": terminal != "succeeded",
             "registry_only": True,
             "rendered": True,
+            "outcome_cause": finished_run_cause(event, outcomes, skipped_items, blocked=blocked),
+            **({"blocked": True} if blocked else {}),
         }
     repo, pr = webhook["repo_name"], webhook["pr_number"]
     run_id = _resolve_run_id(event)
@@ -2222,7 +2363,7 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     pipeline_mutation = _is_pipeline_mutation(event, action)
     pipeline = webhook.get("pipeline") if isinstance(webhook.get("pipeline"), str) else None
     # The gate of an apply reads this same status from the run row.
-    run_succeeded = _terminal_status(outcomes, skipped_items) == "succeeded"
+    run_succeeded = _run_terminal_status(event, outcomes, skipped_items) == "succeeded"
     config_stop = any(is_config_failure(item) for item in outcomes)
     skipped_run = any(item.get("status") == "in_progress" for item in render_items)
     unmerged_lookup = UnmergedApplyLookup(
@@ -2443,6 +2584,7 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             failure_label="ValidateAndResolve",
             rows=[],
             reason=next(str(item.get("error")) for item in outcomes if is_config_failure(item)),
+            delivery=delivery if defer_publication else None,
         )
     elif pipeline_mutation:
         aggregate_body, checkpoint_rows, prior_comment_id = _pipeline_mutation_aggregate_body(
@@ -2666,7 +2808,7 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             pr,
             event,
         )
-    terminal = _terminal_status(outcomes, skipped_items)
+    terminal = _run_terminal_status(event, outcomes, skipped_items)
     if defer_publication:
         execution_failed = terminal != "succeeded"
         terminal_error: str | None = None
@@ -2680,7 +2822,7 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                     if isinstance(bounded, str) and bounded:
                         terminal_error = bounded
                         break
-        blocked = action in MUTATION_ACTIONS and bool(busy)
+        blocked = _run_is_blocked(terminal, outcomes)
         return _complete_deferred_github_publication(
             event,
             repo=repo,
@@ -2692,6 +2834,7 @@ def handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             outcomes=outcomes,
             skipped=skipped_items,
             execution_failed=execution_failed,
+            outcome_cause=finished_run_cause(event, outcomes, skipped_items, blocked=blocked),
             statuses_delivered=True,
             unmerged=unmerged,
             deferred_lock_releases=deferred_lock_releases,

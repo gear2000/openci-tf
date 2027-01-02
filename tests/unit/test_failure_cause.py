@@ -46,8 +46,8 @@ def _cause_shown(state: dict[str, Any]) -> object:
     )
     assert "failure_cause" in summary
     states = load_rendered_run_folder_definition("read")["States"]
-    assert states["WriteFailureManifest"]["ResultPath"] == "$.failure"
-    assert states["FolderExecutionFailed"] == {
+    assert states["RecordWhyFolderStopped"]["ResultPath"] == "$.failure"
+    assert states["FolderStopped"] == {
         "Type": "Fail",
         "Error": "FolderExecutionFailed",
         "CausePath": "$.failure.failure_cause",
@@ -56,6 +56,7 @@ def _cause_shown(state: dict[str, Any]) -> object:
 
 
 def test_timeout_has_a_cause(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(poll_done, "get_bounded_json_with_meta", lambda *_args: (None, None))
     monkeypatch.setattr(
         write_failure_manifest, "put_json_create_only", lambda *_args: "v1"
     )

@@ -20,6 +20,7 @@ class DeadlineExceededError(RuntimeError): pass
 class TriggerMismatchError(RuntimeError): pass
 class MalformedResultError(ValueError): pass
 class DoneMarkerTooLargeError(ValueError): pass
+class DoneMarkerUnavailableError(RuntimeError): pass
 class CredentialExpiredError(RuntimeError): pass
 class ConfigResolutionError(ValueError): pass
 class SsmEnvError(ValueError): pass

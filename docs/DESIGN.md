@@ -85,10 +85,20 @@ invocation with HTTP 429 `TooManyRequestsException` before the handler runs,
 the caller can repeat it after 1, 2 and 4 seconds. Each send checks the same
 absolute deadline and reuses the package, trigger ID and done marker. The
 submission time belongs to the accepted request. A timeout, lost response,
-5xx or handler error stops submission.
+5xx or handler error stops submission. An apply or destroy is then recorded as
+unknown, because the engine may have the job. Only a clear refusal is a failure.
+
+The engine gets the time that is left when the job is sent. Upload links and
+target credentials start when preparation starts, so slow preparation shortens
+the command and never lets it outlive them. The accepted job is saved before
+the CodeBuild link is looked up and the pull request comment is updated. An
+error in either one leaves the job accepted.
 
 If the marker reader loses its connection or its credentials expire, all
-lanes keep polling the original execution until the existing deadline.
+lanes keep polling the original execution until the existing deadline. One last
+look follows at the deadline. It accepts a result that S3 stored in time, even
+when the look itself is late. A result stored later does not count, and an apply
+or destroy without a result in time is recorded as unknown.
 A failed apply or destroy can already have changed resources. Neither a lost
 acknowledgement nor expiry text in a failed step starts a new mutation. If the
 outcome is uncertain, check the original engine execution, marker and target

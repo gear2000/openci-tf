@@ -16,17 +16,22 @@ from src.domain.engine.artifact_limits import (
     STEP_FUNCTIONS_STATE_LIMIT,
 )
 from src.domain.config.folder_config import expand_folder_config_from_outer_state
-from src.domain.engine.artifact_paths import build_folder_artifact_keys, manifest_key
+from src.domain.engine.artifact_paths import (
+    build_folder_artifact_keys_for_run,
+    manifest_key,
+    pointer_type_for_action,
+)
 from src.domain.engine.deployment_buckets import maximum_foundation_bucket_names
 from src.domain.engine.execution_id import compose_execution_id
 from src.domain.engine.inner_state import serialized_state_bytes
-from src.domain.engine.plan_artifacts import expected_plan_artifact_uris
+from src.domain.engine.outer_execution_id import validate_outer_run_id
 from src.domain.engine.result import ExecutionResult
 from src.domain.engine.summary import (
     bounded_summary,
     build_outer_map_outcome,
     validate_outer_map_outcome,
 )
+from src.domain.run.pr_context import github_pr_number
 
 SHARED_MAP_FIELDS = frozenset(
     {
@@ -66,6 +71,56 @@ OPTIONAL_COMPACT_MAP_ITEM_FIELDS = frozenset(
 
 BOUNDED_TASK_CATCH_ERROR = "nested execution failed"
 BOUNDED_MAP_CATCH_ERROR = "map execution failed"
+
+
+def _artifact_scope(run_id: str, action: str, outer_state: dict[str, Any]) -> tuple[int | None, str | None]:
+    """Return the PR number and pointer type of the artifact prefix, or neither for the run prefix."""
+    pr_number = github_pr_number(outer_state.get("notification_target"))
+    if pr_number is None:
+        return None, None
+    try:
+        validate_outer_run_id(run_id)
+    except ValueError:
+        # The PR prefix takes only outer run IDs. Any other run ID keeps its files under the run prefix.
+        return None, None
+    return pr_number, pointer_type_for_action(action)
+
+
+def _production_artifact_layout(
+    item: dict[str, Any],
+    *,
+    map_shared: dict[str, Any] | None,
+    outer_state: dict[str, Any] | None,
+) -> tuple[dict[str, str], str]:
+    """Pointers and manifest URI using the same PR-scoped layout as Collect and RenderPR."""
+    repo_name = str(item.get("repo_name") or (map_shared or {}).get("repo_name") or "")
+    run_id = str(item["run_id"])
+    folder = str(item["folder"])
+    action = str((outer_state or {}).get("action") or item.get("action") or "plan")
+    pr_number, pointer_type = _artifact_scope(run_id, action, outer_state or {})
+    tmp_bucket, done_bucket = _production_buckets()
+    exec_id = str(
+        item.get("execution_id")
+        or compose_execution_id(run_id, folder, int(item.get("attempt") or 0))
+    )
+    keys = build_folder_artifact_keys_for_run(
+        repo_name=repo_name,
+        run_id=run_id,
+        folder_path=folder,
+        pr_number=pr_number,
+        pointer_type=pointer_type,
+    )
+    plan_metadata = keys.destroy_plan_metadata if action == "plan_destroy" else keys.plan_metadata
+    pointers = {
+        "artifacts_prefix": f"s3://{tmp_bucket}/{keys.prefix}",
+        "done": f"s3://{done_bucket}/{exec_id}/done",
+        "plan_metadata": f"s3://{tmp_bucket}/{plan_metadata}",
+    }
+    manifest_uri = (
+        f"s3://{tmp_bucket}/"
+        f"{manifest_key(repo_name, run_id, folder, pr_number=pr_number, pointer_type=pointer_type)}"
+    )
+    return pointers, manifest_uri
 
 
 def validate_folder_config_outer_size(folder_config: object) -> None:
@@ -192,60 +247,64 @@ def _production_buckets() -> tuple[str, str]:
     return buckets["tmp"], buckets["done"]
 
 
-def _maximum_child_success_output(item: dict[str, Any], *, tmp_bucket: str, done_bucket: str) -> dict[str, Any]:
+def _maximum_child_success_output(
+    item: dict[str, Any],
+    *,
+    map_shared: dict[str, Any] | None,
+    outer_state: dict[str, Any] | None,
+) -> dict[str, Any]:
     folder = str(item["folder"])
-    exec_id = str(item.get("execution_id") or compose_execution_id(str(item["run_id"]), folder, int(item.get("attempt") or 0)))
-    repo_name = str(item.get("repo_name") or "")
-    run_id = str(item["run_id"])
+    exec_id = str(
+        item.get("execution_id")
+        or compose_execution_id(str(item["run_id"]), folder, int(item.get("attempt") or 0))
+    )
     attempt = int(item.get("attempt") or 0)
-    folder_keys = build_folder_artifact_keys(repo_name=repo_name, run_id=run_id, folder_path=folder)
-    plan_metadata = expected_plan_artifact_uris(
-        bucket=tmp_bucket,
-        repo_name=repo_name,
-        run_id=run_id,
-        folder_path=folder,
-    ).metadata
-    pointers = {
-        "artifacts_prefix": f"s3://{tmp_bucket}/{folder_keys.prefix}",
-        "done": f"s3://{done_bucket}/{exec_id}/done",
-        "plan_metadata": plan_metadata,
-    }
+    pointers, manifest_uri = _production_artifact_layout(
+        item, map_shared=map_shared, outer_state=outer_state
+    )
     summary = bounded_summary(
         ExecutionResult(exec_id, True, [], None),
         pointers,
         attempt=attempt,
     )
-    summary["manifest_s3_uri"] = f"s3://{tmp_bucket}/{manifest_key(repo_name, run_id, folder)}"
+    summary["manifest_s3_uri"] = manifest_uri
     summary["manifest_sha256"] = "a" * 64
     return summary
 
 
+def _can_return_expired_mark(item: dict[str, Any], outer_state: dict[str, Any]) -> bool:
+    """Tell if every folder of the run can return the mark of an expired credential on top of its links.
+
+    An expired apply or destroy stops the Map, so its results never come back together. A drift
+    result has no plan metadata link, and that link is longer than the mark. The Map cannot start
+    an item without a step index.
+    """
+    action = outer_state.get("action") or item.get("action")
+    return action in {"plan", "report", "plan_destroy"} and type(item.get("step_index")) is int
+
+
 def _maximum_child_failure_output(
-    item: dict[str, Any], *, tmp_bucket: str, done_bucket: str
+    item: dict[str, Any],
+    *,
+    map_shared: dict[str, Any] | None,
+    outer_state: dict[str, Any] | None,
 ) -> dict[str, Any]:
     folder = str(item["folder"])
-    exec_id = str(item.get("execution_id") or compose_execution_id(str(item["run_id"]), folder, int(item.get("attempt") or 0)))
-    repo_name = str(item.get("repo_name") or "")
-    run_id = str(item["run_id"])
+    exec_id = str(
+        item.get("execution_id")
+        or compose_execution_id(str(item["run_id"]), folder, int(item.get("attempt") or 0))
+    )
     attempt = int(item.get("attempt") or 0)
-    folder_keys = build_folder_artifact_keys(repo_name=repo_name, run_id=run_id, folder_path=folder)
-    plan_metadata = expected_plan_artifact_uris(
-        bucket=tmp_bucket,
-        repo_name=repo_name,
-        run_id=run_id,
-        folder_path=folder,
-    ).metadata
-    pointers = {
-        "artifacts_prefix": f"s3://{tmp_bucket}/{folder_keys.prefix}",
-        "done": f"s3://{done_bucket}/{exec_id}/done",
-        "plan_metadata": plan_metadata,
-    }
+    pointers, manifest_uri = _production_artifact_layout(
+        item, map_shared=map_shared, outer_state=outer_state
+    )
     summary = bounded_summary(
         ExecutionResult(exec_id, False, [], "x" * MAX_OUTER_CHILD_ERROR_CHARS),
         pointers,
+        credential_expired=_can_return_expired_mark(item, outer_state or {}),
         attempt=attempt,
     )
-    summary["manifest_s3_uri"] = f"s3://{tmp_bucket}/{manifest_key(repo_name, run_id, folder)}"
+    summary["manifest_s3_uri"] = manifest_uri
     summary["manifest_sha256"] = "a" * 64
     return summary
 
@@ -255,8 +314,8 @@ def _project_production_outcomes(
     *,
     shape: str,
     map_shared: dict[str, Any] | None = None,
+    outer_state: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    tmp_bucket, done_bucket = _production_buckets()
     outcomes: list[dict[str, Any]] = []
     for item in map_items:
         folder = str(item["folder"])
@@ -268,7 +327,9 @@ def _project_production_outcomes(
         enriched = {**item, **(map_shared or {})}
         step_index = item.get("step_index") if isinstance(item.get("step_index"), int) else None
         if shape == "success":
-            output = _maximum_child_success_output(enriched, tmp_bucket=tmp_bucket, done_bucket=done_bucket)
+            output = _maximum_child_success_output(
+                enriched, map_shared=map_shared, outer_state=outer_state
+            )
             outcomes.append(
                 build_outer_map_outcome(
                     folder=folder,
@@ -280,7 +341,7 @@ def _project_production_outcomes(
             )
         elif shape == "failure":
             output = _maximum_child_failure_output(
-                enriched, tmp_bucket=tmp_bucket, done_bucket=done_bucket
+                enriched, map_shared=map_shared, outer_state=outer_state
             )
             outcomes.append(
                 build_outer_map_outcome(
@@ -358,7 +419,9 @@ def validate_outer_resolve_result(result: dict[str, Any]) -> None:
     map_shared = result.get("map_shared") if isinstance(result.get("map_shared"), dict) else None
     if isinstance(map_items, list) and map_items:
         for shape in ("success", "failure", "malformed", "task-catch", "map-catch"):
-            outcomes = _project_production_outcomes(map_items, shape=shape, map_shared=map_shared)
+            outcomes = _project_production_outcomes(
+                map_items, shape=shape, map_shared=map_shared, outer_state=result
+            )
             post_map = apply_map_outcomes_transition(result, outcomes)
             assert_outer_state_within_budget(render_pr_input_state(post_map), stage="render-pr-input")
 

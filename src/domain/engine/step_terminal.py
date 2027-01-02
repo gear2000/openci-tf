@@ -142,17 +142,29 @@ def lambda_task_error_fields(error: object) -> tuple[str | None, str | None]:
     return message, error_type
 
 
-_LOST_SUBMISSION_ERROR_TYPES = frozenset({"EngineAckError", "ConnectionClosedError"})
-_ENGINE_ACK_UNKNOWN = "engine submission outcome unknown"
+ENGINE_SUBMISSION_UNKNOWN = "engine submission outcome unknown"
+# None of these says what the engine did with a job that it has, or may have.
+_NO_OUTCOME_ERROR_TYPES = frozenset({
+    "ConnectionClosedError",
+    # The result of an accepted job could not be read or trusted.
+    "DoneMarkerTooLargeError",
+    "DoneMarkerUnavailableError",
+    "MalformedResultError",
+    # The step that sent or watched the job ended without an answer.
+    "Lambda.AWSLambdaException",
+    "Lambda.SdkClientException",
+    "Lambda.ServiceException",
+    "Lambda.Unknown",
+    "Runtime.ExitError",
+    "Sandbox.Timedout",
+})
 
 
 def submission_outcome_unknown(*, error_type: str | None, message: str | None) -> bool:
-    """True when dispatch ended before a trustworthy engine acknowledgement."""
+    """True when the engine may have the job and no trustworthy result says how it ended."""
     if error_type == "EngineAckError":
-        return message == _ENGINE_ACK_UNKNOWN
-    if error_type == "ConnectionClosedError":
-        return True
-    return False
+        return message == ENGINE_SUBMISSION_UNKNOWN
+    return error_type in _NO_OUTCOME_ERROR_TYPES
 
 
 def structured_step_failure(step: object) -> dict[str, object] | None:

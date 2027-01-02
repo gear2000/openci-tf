@@ -1094,7 +1094,7 @@ def _mutation_executor_terminal_fact(action: str, *, executor: str, state: str) 
     if state == "unknown":
         return (
             f"- This {action} ran on Lambda. "
-            "No result was recorded before openci-tf stopped waiting."
+            "No verified result was recorded."
         )
     return f"- This {action} ran on Lambda."
 

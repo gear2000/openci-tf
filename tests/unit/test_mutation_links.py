@@ -14,7 +14,6 @@ import pytest  # type: ignore[import-not-found]
 
 from botocore.exceptions import ClientError, ReadTimeoutError
 
-from src.core.errors import EngineAckError
 from src.domain.formatters.artifacts import mutation_terminal_comment
 from src.domain.formatters.console_urls import (
     codebuild_build_url,
@@ -50,7 +49,11 @@ def test_start_codebuild_execution_never_fabricates_build_id(monkeypatch):
         lambda name: sfn if name == "stepfunctions" else MagicMock(),
     )
     monkeypatch.setattr(
-        engine, "resolve_codebuild_build_id", lambda *_args, **_kwargs: None
+        engine,
+        "resolve_codebuild_build_id",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("ack path must not query CodeBuild")
+        ),
     )
 
     ack = engine.start_codebuild_execution(
@@ -105,7 +108,7 @@ def test_build_lookup_error_preserves_acceptance(monkeypatch, caplog, operation,
 
 def test_start_codebuild_execution_rejects_missing_timeout(monkeypatch):
     monkeypatch.setattr(engine.boto3, "client", lambda name: MagicMock())
-    with pytest.raises(EngineAckError, match="timeout_seconds"):
+    with pytest.raises(ValueError, match="timeout_seconds"):
         engine.start_codebuild_execution(
             "arn:aws:states:us-east-1:123456789012:stateMachine:engine-codebuild",
             {"trigger_id": "run.infra.0"},

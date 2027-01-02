@@ -7,6 +7,7 @@ import subprocess
 import tarfile
 import zipfile
 from datetime import datetime, timedelta, timezone
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -304,8 +305,12 @@ def test_prepare_submitted_at_is_captured_after_upload_before_submit(monkeypatch
     monkeypatch.setattr(prepare_and_submit, "get_github_token", lambda _: "github-token")
     monkeypatch.setattr(prepare_and_submit.s3, "upload_file", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(prepare_and_submit.s3, "head_object", lambda *_args, **_kwargs: {"version_id": "baseline", "last_modified": datetime.now(timezone.utc)})
-    clock = iter([100.0, 200.0, 300.0, 400.0])
+    clock = count(100.0)
     monkeypatch.setattr(prepare_domain.time, "time", lambda: next(clock))
+    upload_times: list[float] = []
+    monkeypatch.setattr(
+        prepare_and_submit.s3, "upload_file", lambda *_args, **_kwargs: upload_times.append(next(clock))
+    )
     submit_times: list[float] = []
 
     def submit(_payload):
@@ -335,8 +340,8 @@ def test_prepare_submitted_at_is_captured_after_upload_before_submit(monkeypatch
         object(),
     )
 
-    assert result["submitted_at"] == 300.0
-    assert submit_times == [400.0]
+    [uploaded], [submitted] = upload_times, submit_times
+    assert uploaded < result["submitted_at"] == submitted - 1
     assert result["done_baseline_version_id"] == "baseline"
 
 

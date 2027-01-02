@@ -333,30 +333,20 @@ def test_collect_rejects_mismatched_existing_binding(field: str, value: object, 
 
 def test_map_failure_asl_routes_through_render_before_finalize():
     states = render_read_outer_definition()["States"]
-    assert states["RunFolders"]["Catch"] == [
-        {"ErrorEquals": ["States.ALL"], "ResultPath": None, "Next": "FailRunFolders"}
+    assert states["RunFoldersTogether"]["Catch"] == [
+        {"ErrorEquals": ["States.ALL"], "ResultPath": None, "Next": "NoteFoldersFailed"}
     ]
-    assert states["FailRunFolders"] == {
-        "Type": "Pass",
-        "Result": {"failed_step": "RunFolders"},
-        "ResultPath": "$.pipeline_failure",
-        "Next": "RenderPipelineFailure",
-    }
-    render_failure = states["RenderPipelineFailure"]
-    assert render_failure["Type"] == "Task"
-    assert "pipeline_failure.$" in render_failure["Parameters"]
-    assert render_failure["Catch"] == [
-        {"ErrorEquals": ["States.ALL"], "ResultPath": None, "Next": "FinalizeRun"}
-    ]
-    next_after_render = render_failure["Next"]
-    assert next_after_render in ("FinalizeRun", "RouteAfterRender")
-    if next_after_render == "RouteAfterRender":
-        route = states["RouteAfterRender"]
-        assert any(choice.get("Next") == "FinalizeRun" for choice in route["Choices"])
-    assert states["FinalizeRun"]["Next"] == "PipelineFailed"
-    assert "RouteAfterFinalize" not in states
-    assert "ConfigResolutionFailed" not in states
-    assert states["PipelineFailed"]["Type"] == "Fail"
+    note = states["NoteFoldersFailed"]
+    assert note["Result"]["failed_step"] == "RunFolders"
+    assert note["ResultPath"] == "$.pipeline_failure"
+    assert note["Next"] == "RecordStoppedRun"
+    record = states["RecordStoppedRun"]
+    assert record["Parameters"]["record_stopped_run"] is True
+    assert record["Next"] == "IsDeliveryPending"
+    # When even that fails, an already saved result is looked for before the run is closed.
+    assert record["Catch"] == [{"ErrorEquals": ["States.ALL"], "ResultPath": None, "Next": "RecoverSavedResult"}]
+    assert states["WasResultSaved"]["Default"] == "CloseRunAndUnlock"
+    assert states["CloseRunAndUnlock"]["Next"] == "ResultUnavailable"
 
 
 def test_map_failure_routes_through_render_pipeline_failure_not_unreachable_state():

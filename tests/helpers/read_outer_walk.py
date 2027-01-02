@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Config0, Inc.
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Follow the rendered read state machine with the real resolve, render and finalize handlers.
+"""Follow a rendered parent state machine with the real resolve, render and finalize handlers.
 
 Only the clone, GitHub, S3, the lock table, the registry tables and the child execution are
 fakes. The walk proves the graph and the code behind it, not how AWS runs them.
@@ -17,6 +17,7 @@ import pytest
 
 from src.core.errors import LockHeldError
 from src.platform.aws import run_registry, s3 as aws_s3
+from src.platform.aws.run_registry import folders as registry_folders
 from src.platform.aws.run_registry.step_index import registry_step_index_from_state
 from src.services import unmerged_apply
 from src.services.orchestration import finalize_run
@@ -30,8 +31,7 @@ RUN_ID = "1787660208876.7e34ddd6"
 ACCOUNT = "123456789012"
 _CHILD = "arn:aws:states:::states:startExecution.sync:2"
 _START_EXECUTION = "arn:aws:states:::states:startExecution"
-_FINALIZE = {"FinalizeRun", "FinalizeAfterRenderFailure"}
-_GITHUB_COMMENT_STATES = frozenset({"RenderPR", "DeliverGithubPR", "StartGithubDelivery"})
+_GITHUB_COMMENT_STATES = frozenset({"SaveResultAndUnlock", "DeliverGithubPR"})
 _PLAN_OUTPUT = {"plan": "tf/plan.out", "plan_destroy": "destroy.plan.out", "drift": "tf/plan.out"}
 
 
@@ -51,13 +51,51 @@ def _lookup(state: Any, path: str) -> tuple[bool, Any]:
 def _matches(rule: dict[str, Any], state: dict[str, Any]) -> bool:
     if "And" in rule:
         return all(_matches(check, state) for check in rule["And"])
+    if "Or" in rule:
+        return any(_matches(check, state) for check in rule["Or"])
     present, value = _lookup(state, rule["Variable"])
     if "IsPresent" in rule:
         return present is rule["IsPresent"]
     assert present, f"{rule['Variable']} is read without a value"
     if "StringEquals" in rule:
         return value == rule["StringEquals"]
+    if "StringEqualsPath" in rule:
+        other_present, other = _lookup(state, rule["StringEqualsPath"])
+        assert other_present, f"{rule['StringEqualsPath']} is read without a value"
+        return isinstance(value, str) and value == other
     return value is rule["BooleanEquals"]
+
+
+def _format(expression: str, state: dict[str, Any]) -> str:
+    formatted = re.fullmatch(r"States\.Format\('([^']*)', (.+)\)", expression)
+    if not formatted:
+        raise ValueError(f"unsupported States.Format reference {expression!r}")
+    values = []
+    for path in formatted.group(2).split(", "):
+        present, bound = _lookup(state, path)
+        assert present, f"{path} has no value"
+        values.append(bound)
+    return formatted.group(1).format(*values)
+
+
+class Stopped(Exception):
+    """A Fail state ended the graph that it belongs to."""
+
+    def __init__(self, error: str, cause: str) -> None:
+        super().__init__(cause)
+        self.error, self.cause = error, cause
+
+
+def _stop(step: dict[str, Any], state: dict[str, Any]) -> Stopped:
+    cause = step.get("Cause")
+    if "CausePath" in step:
+        path = step["CausePath"]
+        if path.startswith("States.Format("):
+            cause = _format(path, state)
+        else:
+            present, cause = _lookup(state, path)
+            assert present, f"{path} has no value"
+    return Stopped(step["Error"], cause)
 
 
 def _resolve(template: dict[str, Any], state: dict[str, Any], item: Any = None) -> dict[str, Any]:
@@ -69,13 +107,7 @@ def _resolve(template: dict[str, Any], state: dict[str, Any], item: Any = None) 
             if value == "$$.Execution.Id":
                 value = f"arn:aws:states:us-east-1:{ACCOUNT}:execution:openci-tf:{RUN_ID}"
             elif isinstance(value, str) and value.startswith("States.Format("):
-                formatted = re.fullmatch(r"States\.Format\('([^']*)', (.+)\)", value)
-                if not formatted:
-                    raise ValueError(f"unsupported States.Format reference {value!r}")
-                pattern, path = formatted.group(1), formatted.group(2)
-                present, bound = _lookup(state, path)
-                assert present, f"{path} has no value"
-                value = pattern.format(bound)
+                value = _format(value, state)
             else:
                 source = {"$": item} if value.startswith("$$.Map.Item.Value") else None
                 path = value.replace("$$.Map.Item.Value", "$.$", 1) if source else value
@@ -102,12 +134,23 @@ class ReadRun:
         self.failed_starts: set[str] = set()
         self.broken_states: set[str] = set()
         self.broken_comments = False
+        # The loop itself ends after this folder, without the results of any folder.
+        self.broken_loop_after: str | None = None
         self.drifted: set[str] = set()
         self.changed_files = [{"filename": f"{folder}/main.tf", "status": "modified"} for folder in folders]
         self.path: list[str] = []
         self.maps: list[list[dict[str, Any]]] = []
         self.locks: dict[str, str] = {}
+        # The newest attempt of each folder, and every sent and stored attempt.
         self.rows: dict[str, dict[str, Any]] = {}
+        self.attempts: dict[tuple[str, int], dict[str, Any]] = {}
+        self.submissions: dict[tuple[str, int], dict[str, Any]] = {}
+        # Folders whose run was accepted and never answered.
+        self.lost_runs: set[str] = set()
+        # The Fail state that ended the run, with its console cause.
+        self.ending: Stopped | None = None
+        # Every error that a Catch took, in order, so that a failed check shows its reason.
+        self.caught: list[str] = []
         self.run: dict[str, Any] = {"status": "running"}
         self.comments: dict[str, str] = {}
         self.review_only: dict[str, list[str]] = {}
@@ -115,6 +158,7 @@ class ReadRun:
         self._bundle_bytes: dict[str, bytes] = {}
         self._publication_pending: dict[str, dict[str, Any]] = {}
         self._github_delivery_graph: dict[str, Any] | None = None
+        self.delivery_input: dict[str, Any] = {}
         # An apply or destroy writes its one comment here.
         self.github = CommentClient()
         self._action = ""
@@ -180,12 +224,19 @@ class ReadRun:
             run_registry: {
                 "put_folder_record": self._put_row,
                 "get_folder_record": lambda _run, folder: self.rows.get(folder),
+                "get_folder_submission": lambda _run, folder, attempt: self.submissions.get((folder, attempt)),
+                "get_folder_attempt": self._attempt,
                 "get_run_review_only": lambda _run: self.review_only,
                 "get_run_busy_folder": lambda _run: self.busy,
                 "list_folder_records": lambda _run: list(self.rows.values()),
                 "get_run": lambda _run: self.run,
                 "find_latest_successful_pipeline_checkpoint": lambda **_: None,
                 "update_run_status": self._end_run,
+            },
+            registry_folders: {
+                "put_folder_record": self._put_row,
+                "get_folder_submission": lambda _run, folder, attempt: self.submissions.get((folder, attempt)),
+                "get_folder_attempt": self._attempt,
             },
             aws_s3: {
                 "put_text": self._put_bundle_text,
@@ -195,7 +246,7 @@ class ReadRun:
             finalize_run: {
                 "dynamo_table": lambda *_: object(),
                 "put_folder_record": self._put_row,
-                "get_folder_attempt": lambda _run, folder, _attempt: self.rows.get(folder),
+                "get_folder_attempt": self._attempt,
                 "finalize_run_if_running": self._finalize,
             },
         }
@@ -209,6 +260,7 @@ class ReadRun:
         monkeypatch.setattr(render_publication, "mark_run_publication_delivered", self._mark_publication_delivered)
         monkeypatch.setattr(render_publication, "put_text", self._put_bundle_text)
         monkeypatch.setattr(render_publication, "get_object_bytes", self._get_bundle_bytes)
+        monkeypatch.setattr(render_publication, "s3_client", lambda: SimpleNamespace(list_objects_v2=self._list_bundles))
 
     # Tables
 
@@ -249,6 +301,11 @@ class ReadRun:
     def _get_bundle_bytes(self, bucket: str, key: str, _max_bytes: int) -> bytes | None:
         return self._bundle_bytes.get(f"s3://{bucket}/{key}")
 
+    def _list_bundles(self, *, Bucket: str, Prefix: str) -> dict[str, Any]:
+        start = f"s3://{Bucket}/"
+        found = [uri.removeprefix(start) for uri in self._bundle_bytes if uri.startswith(start + Prefix)]
+        return {"Contents": [{"Key": key} for key in found]} if found else {}
+
     def _load_github_delivery_graph(self) -> dict[str, Any]:
         if self._github_delivery_graph is None:
             self._github_delivery_graph = render_github_pr_delivery_definition()
@@ -256,9 +313,15 @@ class ReadRun:
 
     def _put_row(self, **row: Any) -> None:
         """The first row of an attempt stays. A replay must agree with it, as in the registry."""
-        stored = self.rows.setdefault(row["folder"], row)
+        attempt = row.setdefault("attempt", 0)
+        stored = self.attempts.setdefault((row["folder"], attempt), row)
         for name in ("execution_id", "status", "step_index", "account_id"):
-            assert stored[name] == row[name], f"attempt item replay mismatch on {name}"
+            assert stored[name] == row[name], f"attempt item replay mismatch on {name}: {stored} then {row}"
+        if attempt >= self.rows.get(row["folder"], stored)["attempt"]:
+            self.rows[row["folder"]] = stored
+
+    def _attempt(self, _run: str, folder: str, attempt: int) -> dict[str, Any] | None:
+        return self.attempts.get((folder, attempt))
 
     def _end_run(self, _run: str, status: str, *, drift_detected: bool | None = None) -> None:
         self.run.update(status=status, drift_detected=drift_detected)
@@ -282,11 +345,20 @@ class ReadRun:
 
     # The state machine
 
+    def deliver(self, path: list[str]) -> None:
+        """Run the comment delivery workflow with the input that this run gave it."""
+        self._walk(self._load_github_delivery_graph(), self.delivery_input, path)
+
     def _child(self, item: dict[str, Any]) -> dict[str, Any]:
         """The folder's own execution: collect stores the row before it returns."""
         folder = item["folder"]
         if folder in self.failed_starts:
             raise RuntimeError("child execution did not start")
+        self.submissions[folder, 0] = {
+            "execution_id": item["execution_id"], "account_id": item["account_id"], "attempt": 0, "status": "accepted",
+        }
+        if folder in self.lost_runs:
+            raise RuntimeError("the folder run ended without an answer")
         succeeded = folder not in self.failed_plans
         output: dict[str, Any] = {
             "exec_id": item["execution_id"],
@@ -314,21 +386,21 @@ class ReadRun:
         resource = step.get("Resource", "")
         if resource == _CHILD:
             return self._child(payload["Input"])
-        if resource == _START_EXECUTION or name == "StartGithubDelivery":
-            nested = payload.get("Input")
-            delivery_event = _resolve(nested, state) if isinstance(nested, dict) else payload
-            # startExecution (not .sync) returns after the child is started. Delivery failures are
-            # independent; the outer run still routes through RouteAfterGithubDelivery.
+        if resource == _START_EXECUTION:
+            self.delivery_input = payload["Input"]
+            # startExecution (not .sync) returns after the child is started, so its failure stays its own.
             try:
-                self._walk(self._load_github_delivery_graph(), delivery_event, self.path)
+                self.deliver(self.path)
             except AssertionError:
                 raise
-            except Exception:
-                pass
+            except Exception as error:
+                self.caught.append(f"{name}: {error!r}")
             return None
-        if name == "ValidateAndResolve":
-            return resolve.handler(payload, None)
-        return (finalize_run if name in _FINALIZE else render).handler(payload, None)
+        return self._lambda(resource.rpartition(":mock-")[2], payload)
+
+    def _lambda(self, function: str, payload: dict[str, Any]) -> Any:
+        handlers = {"render": render, "resolve": resolve, "finalize": finalize_run}
+        return handlers[function].handler(payload, None)
 
     def _map(self, step: dict[str, Any], state: dict[str, Any]) -> list[dict[str, Any]]:
         items = [
@@ -336,7 +408,12 @@ class ReadRun:
             for item in _lookup(state, step["ItemsPath"])[1]
         ]
         self.maps.append(items)
-        return [self._walk(step["Iterator"], item, []) for item in items]
+        results = []
+        for item in items:
+            results.append(self._walk(step["Iterator"], item, []))
+            if item["folder"] == self.broken_loop_after:
+                raise RuntimeError("the folder loop ended")
+        return results
 
     def _walk(self, graph: dict[str, Any], state: dict[str, Any], path: list[str]) -> dict[str, Any]:
         name = graph["StartAt"]
@@ -344,14 +421,16 @@ class ReadRun:
             path.append(name)
             step = graph["States"][name]
             if step["Type"] == "Fail":
-                return state
+                raise _stop(step, state)
             if step["Type"] == "Choice":
                 name = next(
                     (rule["Next"] for rule in step["Choices"] if _matches(rule, state)), step["Default"]
                 )
                 continue
             ending = step
-            result = step.get("Result", state)
+            result = _resolve(step["Parameters"], state) if step["Type"] == "Pass" and "Parameters" in step else (
+                step.get("Result", state)
+            )
             try:
                 if step["Type"] == "Task":
                     result = self._task(name, step, state)
@@ -362,49 +441,53 @@ class ReadRun:
                     (
                         catch
                         for catch in step.get("Catch", [])
-                        if {type(error).__name__, "States.ALL"} & set(catch["ErrorEquals"])
+                        if {getattr(error, "error", type(error).__name__), "States.ALL"} & set(catch["ErrorEquals"])
                     ),
                     None,
                 )
                 if ending is None or isinstance(error, AssertionError):
                     raise
+                self.caught.append(f"{name}: {error!r}")
+                result = {"Error": getattr(error, "error", type(error).__name__), "Cause": str(error)}
             target = ending.get("ResultPath", "$")
             if target == "$":
                 state = result
             elif target is not None:
                 state = {**state, target.removeprefix("$."): result}
-            if step.get("End"):
-                return state
+            if ending is step and step.get("End"):
+                return _lookup(state, step["OutputPath"])[1] if "OutputPath" in step else state
             name = ending["Next"]
 
     def start(self, definition: dict[str, Any], *, action: str, **event: Any) -> str:
         """Run to the end and return the name of the last state."""
         self._action = action
-        self._walk(
-            definition,
-            {
-                "run_id": RUN_ID,
-                "action": action,
-                "folders": [],
-                "all_flag": False,
-                "affected_flag": False,
-                "notification_target": {"type": "github_pr", "pr_number": 1},
-                "webhook_info": {
-                    "repo_name": "org/repo",
-                    "commit_hash": "a" * 40,
-                    "trigger_id": "trigger",
-                    "pr_number": 1,
-                },
-                "settings": {
-                    "git_url": "https://github.com/org/repo.git",
-                    "ssm_openci_tf_github_token": "/openci-tf/github/token",
-                    "ssm_infracost_api_key": "",
-                    "upstream_urls": {
-                        name: f"https://downloads.example/{name}" for name in ("tofu", "tfsec", "infracost")
-                    },
-                },
-                **event,
-            },
-            self.path,
-        )
+        try:
+            self._walk(definition, self._input(action, event), self.path)
+        except Stopped as stopped:
+            self.ending = stopped
         return self.path[-1]
+
+    def _input(self, action: str, event: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "run_id": RUN_ID,
+            "action": action,
+            "folders": [],
+            "all_flag": False,
+            "affected_flag": False,
+            "notification_target": {"type": "github_pr", "pr_number": 1},
+            "webhook_info": {
+                "repo_name": "org/repo",
+                "commit_hash": "a" * 40,
+                "trigger_id": "trigger",
+                "pr_number": 1,
+            },
+            "settings": {
+                "git_url": "https://github.com/org/repo.git",
+                "ssm_openci_tf_github_token": "/openci-tf/github/token",
+                "ssm_infracost_api_key": "",
+                "upstream_urls": {
+                    name: f"https://downloads.example/{name}" for name in ("tofu", "tfsec", "infracost")
+                },
+            },
+            **event,
+        }

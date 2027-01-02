@@ -97,7 +97,7 @@ def test_one_failed_folder_leaves_the_others_their_own_result(
         notification_target={"type": target, "pr_number": 1},
     )
 
-    assert last == "PipelineFailed"
+    assert last == "RunFailed"
     assert [item["folder"] for item in run.maps[0]] == _FOLDERS
     assert run.run["status"] == "failed"
     failed = "failed" if failure == "failed_plans" else "infrastructure_error"
@@ -119,7 +119,7 @@ def test_failed_drift_folder_does_not_hide_the_others(definition: dict[str, Any]
     run.failed_plans.add("infra/vpc")
     run.drifted.add("infra/app")
 
-    assert run.start(definition, action="drift", pipeline="core") == "PipelineFailed"
+    assert run.start(definition, action="drift", pipeline="core") == "RunFailed"
 
     assert run.run["status"] == "failed"
     assert run.run["drift_detected"] is True
@@ -132,56 +132,74 @@ def test_failed_drift_folder_does_not_hide_the_others(definition: dict[str, Any]
     assert "not run" not in archive.lower()
 
 
-def test_map_failure_keeps_finished_rows_and_fails_the_missing_ones(
-    definition: dict[str, Any], run: ReadRun, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    child = run._child
+def test_a_broken_loop_keeps_finished_rows_and_invents_none(definition: dict[str, Any], run: ReadRun) -> None:
+    run.broken_loop_after = "infra/rds"
 
-    def second_folder_breaks_the_map(item: dict[str, Any]) -> dict[str, Any]:
-        if item["folder"] == "infra/rds":
-            run.broken_states.add("NormalizeFolderOutcome")
-        return child(item)
-
-    monkeypatch.setattr(run, "_child", second_folder_breaks_the_map)
-
-    assert run.start(definition, action="plan", pipeline="core") == "PipelineFailed"
+    assert run.start(definition, action="plan", pipeline="core") == "RunFailed"
 
     assert _path_ends(
         run.path,
         [
-            "RunFolders",
-            "FailRunFolders",
-            "RenderPipelineFailure",
-            "RouteAfterRender",
-            "StartGithubDelivery",
+            "RunFoldersTogether",
+            "NoteFoldersFailed",
+            "RecordStoppedRun",
+            "IsDeliveryPending",
+            "StartCommentDelivery",
             "DeliverGithubPR",
-            "RouteAfterGithubDelivery",
-            "FinalizeRun",
-            "PipelineFailed",
+            "DecideRunOutcome",
+            "RunFailed",
         ],
     )
     assert "failed at RunFolders" in run.comments["pipeline-failure"]
+    assert run.ending is not None and run.ending.cause == "The folder loop stopped before it returned its results."
     assert run.run["status"] == "failed"
-    assert _rows(run, "status") == {
-        "infra/vpc": "succeeded", "infra/rds": "succeeded", "infra/ec2": "failed", "infra/app": "failed",
-    }
-    assert _rows(run, "step_index") == _STEPS
+    # The other two folders never started, so nothing is recorded about them.
+    assert _rows(run, "status") == {"infra/vpc": "succeeded", "infra/rds": "succeeded"}
     assert run.locks == {}
 
 
-def test_map_failure_is_finalized_when_its_comment_fails_too(
+def test_a_folder_that_never_answered_is_recorded_as_unknown(definition: dict[str, Any], run: ReadRun) -> None:
+    run.lost_runs.add("infra/rds")
+    run.broken_loop_after = "infra/rds"
+
+    assert run.start(definition, action="plan", pipeline="core") == "RunFailed"
+
+    assert _rows(run, "status") == {"infra/vpc": "succeeded", "infra/rds": "unknown"}
+    assert run.ending is not None and "'infra/rds' is unknown" in run.ending.cause
+    assert run.locks == {}
+
+
+def test_a_result_that_cannot_be_checked_leaves_the_other_folders_theirs(
     definition: dict[str, Any], run: ReadRun
 ) -> None:
-    run.broken_states |= {"NormalizeFolderOutcome", "RenderPipelineFailure"}
+    child = run._child
 
-    assert run.start(definition, action="plan", pipeline="core") == "PipelineFailed"
+    def check_fails_for_one_folder(item: dict[str, Any]) -> dict[str, Any]:
+        (run.broken_states.add if item["folder"] == "infra/rds" else run.broken_states.discard)("KeepFolderResult")
+        return child(item)
 
-    assert run.path[-3:] == ["RenderPipelineFailure", "FinalizeRun", "PipelineFailed"]
+    run._child = check_fails_for_one_folder  # type: ignore[method-assign]
+
+    assert run.start(definition, action="plan", pipeline="core") == "RunFailed"
+
+    # Every folder finished, so every saved row stays as its own run wrote it.
+    assert _rows(run, "status") == {folder: "succeeded" for folder in _FOLDERS}
     assert run.run["status"] == "failed"
-    assert _rows(run, "status") == {
-        "infra/vpc": "succeeded", "infra/rds": "failed", "infra/ec2": "failed", "infra/app": "failed",
-    }
-    assert _rows(run, "step_index") == _STEPS
+    assert run.ending is not None and "'infra/rds' is unknown" in run.ending.cause
+    assert run.locks == {}
+
+
+def test_a_stop_that_cannot_be_saved_still_closes_the_run(definition: dict[str, Any], run: ReadRun) -> None:
+    run.broken_loop_after = "infra/vpc"
+    run.broken_states.add("RecordStoppedRun")
+
+    assert run.start(definition, action="plan", pipeline="core") == "ResultUnavailable"
+
+    assert run.path[-5:] == [
+        "RecordStoppedRun", "RecoverSavedResult", "WasResultSaved", "CloseRunAndUnlock", "ResultUnavailable",
+    ]
+    assert run.run["status"] == "failed"
+    assert _rows(run, "status") == {"infra/vpc": "succeeded"}
     assert run.locks == {}
 
 
@@ -191,13 +209,13 @@ def test_render_failure_keeps_the_rows_and_releases_the_locks(
 ) -> None:
     run.broken_comments = True
     if cleanup_fails:
-        run.broken_states.add("FinalizeAfterRenderFailure")
-        run.broken_states.add("RenderPR")
+        run.broken_states.add("CloseRunAndUnlock")
+        run.broken_states.add("SaveResultAndUnlock")
     last = run.start(definition, action="plan", pipeline="core")
 
     assert _rows(run, "status") == {folder: "succeeded" for folder in _FOLDERS}
     if cleanup_fails:
-        assert last == "FinalizeRunFailed"
+        assert last == "CleanupFailed"
         assert run.run["status"] == "running"
         assert run.locks
     else:
@@ -212,20 +230,20 @@ def test_no_affected_folder_ends_in_the_render_without_a_map(
 ) -> None:
     run.changed_files = [{"filename": "README.md", "status": "modified"}]
     if placeholder_fails:
-        run.broken_states.add("RenderPlaceholder")
+        run.broken_states.add("ShowProgressComment")
 
     assert run.start(definition, action="plan", affected_flag=True) == "Done"
 
     assert _path_ends(
         run.path,
         [
-            "RenderPlaceholder",
-            "NextStep",
-            "RenderPR",
-            "RouteAfterRender",
-            "StartGithubDelivery",
+            "ShowProgressComment",
+            "AnyFoldersToRun",
+            "SaveResultAndUnlock",
+            "IsDeliveryPending",
+            "StartCommentDelivery",
             "DeliverGithubPR",
-            "RouteAfterGithubDelivery",
+            "DecideRunOutcome",
             "Done",
         ],
     )
@@ -242,23 +260,22 @@ def test_locked_folders_end_in_the_render_without_a_map(
 ) -> None:
     run.locks = {"infra/vpc": "other", "infra/rds": "other"}
     if placeholder_fails:
-        run.broken_states.add("RenderPlaceholder")
+        run.broken_states.add("ShowProgressComment")
 
     last = run.start(definition, action="plan", folders=["infra/vpc", "infra/rds"])
 
-    assert last == "PipelineFailed"
+    assert last == "Blocked"
     assert _path_ends(
         run.path,
         [
-            "RenderPlaceholder",
-            "NextStep",
-            "RenderPR",
-            "RouteAfterRender",
-            "StartGithubDelivery",
+            "ShowProgressComment",
+            "AnyFoldersToRun",
+            "SaveResultAndUnlock",
+            "IsDeliveryPending",
+            "StartCommentDelivery",
             "DeliverGithubPR",
-            "RouteAfterGithubDelivery",
-            "FinalizeRun",
-            "PipelineFailed",
+            "DecideRunOutcome",
+            "Blocked",
         ],
     )
     assert run.maps == []
@@ -273,7 +290,7 @@ def test_locked_folders_end_in_the_render_without_a_map(
 def test_a_list_with_one_locked_folder_plans_the_others(definition: dict[str, Any], run: ReadRun) -> None:
     run.locks = {"infra/vpc": "other"}
 
-    assert run.start(definition, action="plan", folders=["infra/vpc", "infra/rds"]) == "PipelineFailed"
+    assert run.start(definition, action="plan", folders=["infra/vpc", "infra/rds"]) == "Blocked"
 
     assert [[item["folder"] for item in items] for items in run.maps] == [["infra/rds"]]
     assert _rows(run, "status") == {"infra/rds": "succeeded", "infra/vpc": "in_progress"}
@@ -284,18 +301,17 @@ def test_a_list_with_one_locked_folder_plans_the_others(definition: dict[str, An
 def test_one_locked_folder_refuses_the_whole_pipeline(definition: dict[str, Any], run: ReadRun) -> None:
     run.locks = {"infra/app": "other"}
 
-    assert run.start(definition, action="plan", pipeline="core") == "PipelineFailed"
+    assert run.start(definition, action="plan", pipeline="core") == "Blocked"
 
     assert run.path == [
-        "ValidateAndResolve",
-        "NormalizeConfigError",
-        "RenderPR",
-        "RouteAfterRender",
-        "StartGithubDelivery",
+        "ResolveFoldersAndLock",
+        "KeepConfigError",
+        "SaveResultAndUnlock",
+        "IsDeliveryPending",
+        "StartCommentDelivery",
         "DeliverGithubPR",
-        "RouteAfterGithubDelivery",
-        "FinalizeRun",
-        "PipelineFailed",
+        "DecideRunOutcome",
+        "Blocked",
     ]
     assert run.maps == []
     assert run.run["status"] == "failed"
@@ -311,16 +327,9 @@ def test_one_locked_folder_refuses_the_whole_pipeline(definition: dict[str, Any]
 
 
 def test_map_pipeline_failure_defers_github_until_delivery(
-    definition: dict[str, Any], run: ReadRun, monkeypatch: pytest.MonkeyPatch
+    definition: dict[str, Any], run: ReadRun
 ) -> None:
-    child = run._child
-
-    def second_folder_breaks_the_map(item: dict[str, Any]) -> dict[str, Any]:
-        if item["folder"] == "infra/rds":
-            run.broken_states.add("NormalizeFolderOutcome")
-        return child(item)
-
-    monkeypatch.setattr(run, "_child", second_folder_breaks_the_map)
+    run.broken_loop_after = "infra/rds"
     posted_before_delivery: list[str] = []
     original_comment = run._comment
 
@@ -331,7 +340,7 @@ def test_map_pipeline_failure_defers_github_until_delivery(
 
     run._comment = track_posts  # type: ignore[method-assign]
 
-    assert run.start(definition, action="plan", pipeline="core") == "PipelineFailed"
+    assert run.start(definition, action="plan", pipeline="core") == "RunFailed"
 
     assert posted_before_delivery == []
     assert "failed at RunFolders" in run.comments["pipeline-failure"]

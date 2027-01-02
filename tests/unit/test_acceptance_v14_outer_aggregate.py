@@ -406,7 +406,7 @@ def test_attempt_one_named_credential_expiry_is_terminal_not_retried():
     from tests.helpers.rendered_run_folder_asl import load_rendered_run_folder_definition
 
     states = load_rendered_run_folder_definition("read")["States"]
-    choices = states["RouteProbeOutcome"]["Choices"]
+    choices = states["WhatHappened"]["Choices"]
     retry_predicates = next(
         rule["And"]
         for rule in choices
@@ -432,7 +432,7 @@ def test_attempt_one_named_credential_expiry_is_terminal_not_retried():
             for item in rule.get("And", [])
         )
     )
-    assert probe_retry_rule["Next"] == "BookkeepCredentialRetry"
+    assert probe_retry_rule["Next"] == "RecordRetry"
     terminal_predicates = next(
         rule["And"]
         for rule in choices
@@ -455,16 +455,16 @@ def test_attempt_one_named_credential_expiry_is_terminal_not_retried():
         for rule in choices
         if any(item.get("StringEquals") == "complete" for item in rule.get("And", []))
     )
-    assert complete_rule["Next"] == "Collect"
-    assert states["PrepareAndSubmit"]["Catch"][0]["Next"] == "RouteProbeOutcome"
-    assert states["ProbeDone"]["Catch"][0]["Next"] == "RouteProbeOutcome"
+    assert complete_rule["Next"] == "SaveFolderEvidence"
+    assert states["SubmitJob"]["Catch"][0]["Next"] == "WhatHappened"
+    assert states["LookForResult"]["Catch"][0]["Next"] == "WhatHappened"
 
 
 def test_collect_failure_routes_raw_credential_expiry_to_manifest_writer():
     from tests.helpers.rendered_run_folder_asl import load_rendered_run_folder_definition
 
     states = load_rendered_run_folder_definition("read")["States"]
-    assert states["Collect"]["Catch"][0]["Next"] == "WriteFailureManifest"
+    assert states["SaveFolderEvidence"]["Catch"][0]["Next"] == "RecordWhyFolderStopped"
     assert "NormalizeCollectFailure" not in states
 
 

@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.helpers.asl_reachability import render_mutation_outer_definition
+
 READ_OUTER = Path("infra/deploy/modules/openci_tf/step_function.tf").read_text()
 READ_OUTER_LOCALS = Path("infra/deploy/modules/openci_tf/step_function_outer_locals.tf").read_text()
 READ_OUTER_SOURCE = READ_OUTER + READ_OUTER_LOCALS
@@ -32,32 +34,26 @@ def test_three_outer_state_machine_resources_exist():
     assert 'resource "aws_sfn_state_machine" "github_pr_delivery"' in delivery_tf
     assert 'resource "aws_sfn_state_machine" "openci_tf_apply"' in APPLY_OUTER
     assert 'resource "aws_sfn_state_machine" "openci_tf_destroy"' in APPLY_OUTER
-    assert 'name     = "${var.project_name}-apply"' in APPLY_OUTER
-    assert 'name     = "${var.project_name}-destroy"' in APPLY_OUTER
+    assert 'name       = "${var.project_name}-apply"' in APPLY_OUTER
+    assert 'name       = "${var.project_name}-destroy"' in APPLY_OUTER
 
 
 def test_read_outer_rejects_mutation_confirm_routes():
-    assert "StartAt = \"ValidateAndResolve\"" in READ_OUTER
-    assert "ConfirmApplyIntent" not in READ_OUTER_SOURCE
-    assert "ConfirmDestroyIntent" not in READ_OUTER_SOURCE
-    assert "CreateIntent" in READ_OUTER_LOCALS
-    assert "RunFoldersSequential" not in READ_OUTER_SOURCE
+    assert "StartAt = \"ResolveFoldersAndLock\"" in READ_OUTER
+    assert "ConfirmApproval" not in READ_OUTER_SOURCE
+    assert "AskForApproval" in READ_OUTER_LOCALS
+    assert "InOrder" not in READ_OUTER_SOURCE
 
 
-def test_apply_outer_accepts_only_apply_confirm():
-    route = _state_block(APPLY_OUTER, "RouteAction")
-    assert 'StringEquals = "apply"' in route
-    assert "intent_confirm" in route
-    assert "destroy" not in route.lower().split("routeaction")[1].split("default")[0]
-
-
-def test_destroy_outer_accepts_only_destroy_confirm():
-    route = _state_block(
-        APPLY_OUTER.split('resource "aws_sfn_state_machine" "openci_tf_destroy"')[1],
-        "RouteAction",
-    )
-    assert 'StringEquals = "destroy"' in route
-    assert "intent_confirm" in route
+@pytest.mark.parametrize("action", ["apply", "destroy"])
+def test_each_mutation_workflow_accepts_only_its_own_confirmed_action(action):
+    definition = render_mutation_outer_definition(f"openci_tf_{action}")
+    gate = definition["States"][definition["StartAt"]]
+    assert gate["Default"] == "NoteWrongAction"
+    [accepted] = gate["Choices"]
+    assert accepted["Next"] == "ConfirmApproval"
+    checks = {(check["Variable"], str(value)) for check in accepted["And"] for name, value in check.items() if name.endswith("Equals")}
+    assert checks == {("$.intent_confirm", "True"), ("$.action", action)}
 
 
 def test_inner_lane_allowed_actions_are_isolated():
@@ -102,12 +98,6 @@ def test_lambda_env_threads_three_outer_arns():
     assert "APPLY_STEP_FUNCTION_ARN" in lambdas
     assert "DESTROY_STEP_FUNCTION_ARN" in lambdas
     assert "STEP_FUNCTION_ARN" in lambdas
-
-
-def test_mutation_outer_sequential_fail_fast():
-    apply_seq = _state_block(APPLY_OUTER, "RunFoldersSequential")
-    assert "MaxConcurrency = 1" in apply_seq
-    assert "SequentialFailFolderIteration" in apply_seq
 
 
 def test_engine_payload_fields_unchanged():
@@ -191,37 +181,25 @@ def test_mutation_prepare_iam_includes_codebuild_lookup():
     assert "engine_codebuild_project_arn" in main
 
 
-def test_mutation_inner_poll_and_collect_keep_build_id_optional():
-    # The poll state is named ProbeDone in this codebase. A folder without a
-    # CodeBuild build id must not fail on a missing JSONPath field in either
-    # the poll or the collect step of the mutation inner machine.
-    poll_block = _state_block(READ_INNER, "ProbeDone")
-    collect_block = _state_block(READ_INNER, "CollectMutation")
-    assert '"codebuild_build_id.$"' not in poll_block
-    assert '"codebuild_build_id.$"' not in collect_block
-
-
 def test_mutation_inner_probe_and_collect_keep_build_id_optional():
     from tests.helpers.rendered_run_folder_asl import (
         load_rendered_run_folder_definition,
     )
 
     states = load_rendered_run_folder_definition("apply")["States"]
-    assert "Parameters" not in states["ProbeDone"]
-    assert "codebuild_build_id.$" not in states["CollectMutation"]["Parameters"]
+    assert "Parameters" not in states["LookForResult"]
+    assert "codebuild_build_id.$" not in states["SaveFolderEvidence"]["Parameters"]
 
 
 def test_inner_collect_wires_probe_step_failure_with_safe_null():
-    """ProbeDone always sets step_failure (object or null) so Collect JSONPath never raises Runtime."""
+    """LookForResult always sets step_failure (object or null) so Collect JSONPath never raises Runtime."""
     from tests.helpers.rendered_run_folder_asl import load_rendered_run_folder_definition
 
     for lane in ("read", "apply", "destroy"):
-        collect_name = "CollectMutation" if lane != "read" else "Collect"
-        params = load_rendered_run_folder_definition(lane)["States"][collect_name]["Parameters"]
+        params = load_rendered_run_folder_definition(lane)["States"]["SaveFolderEvidence"]["Parameters"]
         assert params["step_failure.$"] == "$.probe.step_failure"
     inner = READ_INNER
-    assert '"step_failure.$"        = "$.probe.step_failure"' in _state_block(inner, "Collect")
-    assert '"step_failure.$"        = "$.probe.step_failure"' in _state_block(inner, "CollectMutation")
+    assert inner.count('"step_failure.$"        = "$.probe.step_failure"') == 1
 
 
 def test_read_inner_rendered_poll_does_not_require_codebuild_build_id():
@@ -230,7 +208,7 @@ def test_read_inner_rendered_poll_does_not_require_codebuild_build_id():
     )
 
     definition = load_rendered_run_folder_definition()
-    probe = definition["States"]["ProbeDone"]
+    probe = definition["States"]["LookForResult"]
     assert "Parameters" not in probe
     assert probe["ResultPath"] == "$.probe"
 

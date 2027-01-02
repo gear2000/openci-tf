@@ -151,7 +151,12 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
     monkeypatch.setattr(run_registry, "list_folder_records", lambda _run: list(rows.values()))
     monkeypatch.setattr(publish_mutation_progress, "get_folder_record", lambda _run, folder: rows.get(folder))
     monkeypatch.setattr(run_registry, "get_folder_record", lambda _run, folder: rows.get(folder))
-    monkeypatch.setattr(run_registry, "get_folder_submission", lambda *_: None)
+    for module in (run_registry, run_registry.folders):
+        monkeypatch.setattr(module, "get_folder_submission", lambda *_: None)
+        monkeypatch.setattr(
+            module, "get_folder_attempt",
+            lambda _run, folder, attempt: row if (row := rows.get(folder)) and row["attempt"] == attempt else None,
+        )
     monkeypatch.setattr(run_registry, "get_run", lambda _run: {})
     monkeypatch.setattr(publish_mutation_progress, "get_run", lambda _run: {
         "notification_target": {"type": "github_pr", "pr_number": PR_NUMBER}, "sfn_execution_arn": _ARN,

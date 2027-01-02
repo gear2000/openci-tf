@@ -105,7 +105,7 @@ def _matches_choice_rule(rule: dict[str, Any], state: dict[str, Any]) -> bool:
 
 def test_second_credential_expiry_without_probe_routes_to_failure_manifest() -> None:
     route = load_rendered_run_folder_definition("read")["States"][
-        "RouteProbeOutcome"
+        "WhatHappened"
     ]
     state = {
         **_state(attempt=1),
@@ -122,7 +122,7 @@ def test_second_credential_expiry_without_probe_routes_to_failure_manifest() -> 
             selected = rule["Next"]
             break
 
-    assert selected == "WriteFailureManifest"
+    assert selected == "RecordWhyFolderStopped"
 
 
 def test_terminal_named_expiry_remains_classified_after_retry() -> None:
@@ -231,7 +231,7 @@ def test_mutation_bookkeeping_preserves_plan_pin(action: str) -> None:
 
 
 def _route_selected(state: dict[str, Any], lane: str = "read") -> str:
-    route = load_rendered_run_folder_definition(lane)["States"]["RouteProbeOutcome"]
+    route = load_rendered_run_folder_definition(lane)["States"]["WhatHappened"]
     for rule in route["Choices"]:
         if _matches_choice_rule(rule, state):
             return rule["Next"]
@@ -246,7 +246,7 @@ def test_caught_expiry_cannot_restart_a_pending_probe() -> None:
         "probe": {"probe_status": "pending", "exec_id": "e" * 32, "attempt": 0},
         "error": {"Error": "CredentialExpiredError", "Cause": "expired mid poll"},
     }
-    assert _route_selected(state) == "WriteFailureManifest"
+    assert _route_selected(state) == "RecordWhyFolderStopped"
 
 
 def test_stale_error_cannot_resubmit_a_completed_probe() -> None:
@@ -261,7 +261,7 @@ def test_stale_error_cannot_resubmit_a_completed_probe() -> None:
         },
         "error": {"Error": "CredentialExpiredError", "Cause": "stale"},
     }
-    assert _route_selected(state) == "WriteFailureManifest"
+    assert _route_selected(state) == "RecordWhyFolderStopped"
 
 
 def test_exhausted_mid_loop_expiry_terminates_instead_of_polling_forever() -> None:
@@ -273,15 +273,15 @@ def test_exhausted_mid_loop_expiry_terminates_instead_of_polling_forever() -> No
         "probe": {"probe_status": "pending", "exec_id": "e" * 32, "attempt": 1},
         "error": {"Error": "CredentialExpiredError", "Cause": "expired again"},
     }
-    assert _route_selected(state) == "WriteFailureManifest"
+    assert _route_selected(state) == "RecordWhyFolderStopped"
 
 
 def test_error_free_probe_statuses_route_unchanged() -> None:
     for status, expected in (
-        ("pending", "WaitBeforeProbe"),
-        ("complete", "Collect"),
-        ("terminal", "Collect"),
-        ("expired", "WriteFailureManifest"),
+        ("pending", "WaitBeforeChecking"),
+        ("complete", "SaveFolderEvidence"),
+        ("terminal", "SaveFolderEvidence"),
+        ("expired", "RecordWhyFolderStopped"),
     ):
         state = {**_state(attempt=0), "probe": {"probe_status": status}}
         state.pop("error")
@@ -319,20 +319,20 @@ def test_expired_observer_reconciles_original_marker(monkeypatch, lane, previous
     read = Mock(side_effect=[
         ClientError({"Error": {"Code": "ExpiredToken"}}, "GetObject"),
         ReadTimeoutError(endpoint_url="https://example.invalid"),
-        _marker(version="old"), _marker(),
+        _marker(version="old"), _marker(), (None, None),
     ])
     monkeypatch.setattr(poll_done, "get_bounded_json_with_meta", read)
     for _ in range(3):
         state["probe"] = poll_done.handler(state, None)
-        assert _route_selected(state, lane) == "WaitForWake"
+        assert _route_selected(state, lane) == "WaitForResult"
     state["probe"] = poll_done.handler(state, None)
-    assert _route_selected(state, lane) == ("Collect" if lane == "read" else "CollectMutation")
+    assert _route_selected(state, lane) == "SaveFolderEvidence"
     assert state["probe"]["succeeded"]
     assert [c.args[1] for c in read.call_args_list] == ["run.infra.0/done"] * 4
     state["deadline_at"] = "2000-01-01T00:00:00Z"
     state["probe"] = poll_done.handler(state, None)
-    assert _route_selected(state, lane) == "WriteFailureManifest"
-    assert read.call_count == 4
+    assert _route_selected(state, lane) == "RecordWhyFolderStopped"
+    assert read.call_count == 5
 
 
 @pytest.mark.parametrize("lane", ["read", "apply", "destroy"])
@@ -343,18 +343,18 @@ def test_terminal_step_expiry_can_only_repeat_a_read(monkeypatch, lane):
     state["probe"] = poll_done.handler(state, None)
     assert state["probe"]["credential_expired"] and not state["probe"]["succeeded"]
     if lane == "read":
-        assert _route_selected(state, lane) == "BookkeepCredentialRetry"
+        assert _route_selected(state, lane) == "RecordRetry"
         state["probe"]["attempt"] = 1
-        assert _route_selected(state, lane) == "Collect"
+        assert _route_selected(state, lane) == "SaveFolderEvidence"
     else:
-        assert _route_selected(state, lane) == "CollectMutation"
+        assert _route_selected(state, lane) == "SaveFolderEvidence"
 
 
 @pytest.mark.parametrize("lane", ["apply", "destroy"])
 def test_caught_expiry_after_acceptance_never_resubmits(lane):
     state = _accepted(lane)
     state["error"] = {"Error": "CredentialExpiredError"}
-    assert _route_selected(state, lane) != "BookkeepCredentialRetry"
+    assert _route_selected(state, lane) != "RecordRetry"
     with pytest.raises(ValueError, match="submitted mutation"):
         persist_retry_attempt.CredentialRetry.from_event(state)
 
@@ -362,8 +362,8 @@ def test_caught_expiry_after_acceptance_never_resubmits(lane):
 @pytest.mark.parametrize("lane", ["read", "apply", "destroy"])
 def test_only_first_preparation_expiry_retries(lane):
     action = "plan" if lane == "read" else lane
-    assert _route_selected(_state(action=action), lane) == "BookkeepCredentialRetry"
-    assert _route_selected(_state(action=action, attempt=1), lane) == "WriteFailureManifest"
+    assert _route_selected(_state(action=action), lane) == "RecordRetry"
+    assert _route_selected(_state(action=action, attempt=1), lane) == "RecordWhyFolderStopped"
 
 
 @pytest.mark.parametrize("lane", ["read", "apply", "destroy"])
@@ -378,4 +378,4 @@ def test_long_codebuild_failure_never_resubmits_or_returns_context(monkeypatch, 
     assert state["probe"]["probe_status"] == "terminal"
     assert state["probe"]["error"] == "codebuild_timed_out_without_result"
     assert "private" not in json.dumps(state["probe"])
-    assert _route_selected(state, lane) == ("Collect" if lane == "read" else "CollectMutation")
+    assert _route_selected(state, lane) == "SaveFolderEvidence"

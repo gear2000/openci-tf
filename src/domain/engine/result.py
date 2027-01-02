@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from src.core.errors import MalformedResultError, TriggerMismatchError
 from src.core.terminal_evidence import redact_and_bound_terminal_evidence
+from src.domain.engine.output_limit import EXPIRY_SIGNATURES, quotable_output
 from src.domain.engine.step_terminal import bounded_step_output_message
 from src.domain.engine.artifact_limits import (
     MAX_DONE_MARKER_ERROR_CHARS,
@@ -20,7 +21,6 @@ from src.domain.engine.artifact_limits import (
     MIN_ENGINE_EXIT_CODE,
 )
 
-_EXPIRY_SIGNATURES = ("expiredtoken", "expired token", "security token included in the request is expired")
 _ENGINE_STEP_NAME = "step-0"
 _FINALIZER_FAILURES = frozenset({
     "codebuild_failed_without_result",
@@ -35,7 +35,12 @@ _STEP_STATUSES = frozenset({"succeeded", "failed"})
 
 
 def has_credential_expiry_signature(message: str) -> bool:
-    return any(signature in message.lower() for signature in _EXPIRY_SIGNATURES)
+    return any(signature in message.lower() for signature in EXPIRY_SIGNATURES)
+
+
+def ended_without_result(error: object, steps: object) -> bool:
+    """True when the engine's finalizer wrote the marker because the job left no result."""
+    return error in _FINALIZER_FAILURES and not steps
 
 
 def _marker_error(message: str) -> str:
@@ -63,7 +68,7 @@ def _failed_step_outputs(steps: list) -> list[tuple[dict, str]]:
             continue
         output = step.get("output")
         if isinstance(output, str) and output.strip():
-            outputs.append((step, output))
+            outputs.append((step, quotable_output(output)))
     return outputs
 
 
@@ -137,7 +142,7 @@ def _validate_contract_step(step: object, *, top_status: str) -> dict:
         "status": step_status,
         "exit_code": exit_code,
         "duration_seconds": duration_seconds,
-        "output": output,
+        "output": quotable_output(output),
     }
 
 

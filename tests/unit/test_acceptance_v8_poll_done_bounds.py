@@ -526,11 +526,11 @@ def test_parse_result_still_reads_full_output_for_derivation():
 def test_rendered_asl_probe_routes_catchable_failures_to_manifest_writer():
     from tests.helpers.rendered_run_folder_asl import load_rendered_run_folder_definition
 
-    probe = load_rendered_run_folder_definition("read")["States"]["ProbeDone"]
+    probe = load_rendered_run_folder_definition("read")["States"]["LookForResult"]
     assert probe["ResultPath"] == "$.probe"
-    assert probe["Next"] == "RouteProbeOutcome"
+    assert probe["Next"] == "WhatHappened"
     assert probe["Catch"][1]["ErrorEquals"] == ["States.ALL"]
-    assert probe["Catch"][1]["Next"] == "WriteFailureManifest"
+    assert probe["Catch"][1]["Next"] == "RecordWhyFolderStopped"
 
 
 def test_max_accepted_poll_result_budget_tracks_map_item_size():

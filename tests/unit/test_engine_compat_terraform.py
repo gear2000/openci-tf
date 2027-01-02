@@ -94,8 +94,8 @@ def test_retry_task_passes_the_complete_pinned_clone_envelope():
 
     for lane in ("read", "apply", "destroy"):
         task = load_rendered_run_folder_definition(lane)["States"][
-            "BookkeepCredentialRetry"
+            "RecordRetry"
         ]
         assert task["Parameters"]["event.$"] == "$"
         assert task["ResultPath"] == "$"
-        assert task["Next"] == "PrepareAndSubmit"
+        assert task["Next"] == "SubmitJob"

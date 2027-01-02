@@ -7,17 +7,24 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 
 import boto3  # type: ignore[import-not-found]
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from dataclasses import replace
 
-from src.core.errors import BudgetUnmintableError, CredentialExpiredError
+from src.core.errors import (
+    BudgetUnmintableError,
+    CredentialExpiredError,
+    DeadlineExceededError,
+    EngineAckError,
+)
 from src.core.logging import get_logger
 from src.core.models import FolderConfig
 from src.domain.accounts.binding import (
@@ -49,13 +56,14 @@ from src.domain.engine.payload import EnginePayload
 from src.domain.engine.prepare import prepare_and_submit
 from src.domain.engine.presign import effective_horizon, validate_presign_budget
 from src.domain.engine.result import has_credential_expiry_signature
+from src.domain.engine.step_terminal import ENGINE_SUBMISSION_UNKNOWN
 from src.domain.ssm_env.resolve import resolve_ssm_env_vars
 from src.platform.aws import engine, s3, sops, sts
 from src.platform.aws.dynamo import (
     get_allowed_state_pairs,
     get_config0_mutation_execution_target,
 )
-from src.platform.aws.run_registry import put_folder_submission
+from src.platform.aws.run_registry import RunRegistryError, put_folder_submission
 from src.platform.aws.ssm import get_github_token, get_parameter
 from src.platform.git.clone import cleanup_clone, read_rules, shallow_clone
 from src.platform.git.origin import validate_clone_source
@@ -369,7 +377,16 @@ def handler(event: dict, _context: object) -> dict:
     install_mode = _trusted_install_mode() if lane_mode in _MUTATION_ACTIONS else ""
     attempt, budget = int(event["attempt"]), int(event["budget"])
     deadline_at = event["deadline_at"]
+    started_at = time.time()
     execution_budget = remaining_seconds(deadline_at, cap_seconds=budget)
+
+    def usable_seconds() -> int:
+        """What is left now of the run, and of the links and credentials that start here."""
+        unexpired = math.ceil(started_at + execution_budget - time.time())
+        if unexpired <= 0:
+            raise DeadlineExceededError("execution budget ended before submission")
+        return min(remaining_seconds(deadline_at, cap_seconds=budget), unexpired)
+
     credentials = boto3.Session().get_credentials()
     validate_presign_budget(
         execution_budget, effective_horizon(credentials=credentials)
@@ -525,7 +542,7 @@ def handler(event: dict, _context: object) -> dict:
         check_files["checks.py"] = Path(checks.__file__).read_bytes()
     # CodeBuild environment overrides require strings. The shared engine
     # contract canonically coerces an empty KMS sops_path back to None.
-    payload = EnginePayload(
+    engine_payload = EnginePayload(
         execution_id,
         f"s3://{package_bucket}/{package_key}",
         "kms",
@@ -535,7 +552,8 @@ def handler(event: dict, _context: object) -> dict:
         resolved.execution_target,
         execution_budget,
     )
-    payload.validate()
+    engine_payload.validate()
+    payload = dict(engine_payload.__dict__)
 
     done_key = f"{execution_id}/done"
     baseline = s3.head_object(done_bucket, done_key)
@@ -569,7 +587,7 @@ def handler(event: dict, _context: object) -> dict:
                 check_digests=tuple((name, hashlib.sha256(data).hexdigest()) for name, data in check_files.items()),
                 rules_pin=pin,
                 rule_paths=rule_paths,
-                execution_budget=execution_budget,
+                execution_budget=usable_seconds(),
             )
         )
         try:
@@ -591,12 +609,12 @@ def handler(event: dict, _context: object) -> dict:
                         os.environ["ENGINE_INIT_LAMBDA_NAME"], body
                     )
 
-            def assert_submission_before_deadline() -> None:
-                """Refuse engine work after package construction consumed the run."""
-                remaining_seconds(deadline_at, cap_seconds=budget)
+            def refresh_timeout() -> None:
+                """Send the time that staging left, and refuse to send when none is left."""
+                payload["timeout_seconds"] = usable_seconds()
 
             submission = prepare_and_submit(
-                payload=payload.__dict__,
+                payload=payload,
                 secrets=secrets,
                 encrypt=lambda plain: sops.encrypt_file(
                     plain, os.environ["KMS_KEY_ARN"]
@@ -606,7 +624,7 @@ def handler(event: dict, _context: object) -> dict:
                     archive, package_bucket, package_key
                 ),
                 submit=submit,
-                pre_submit=assert_submission_before_deadline,
+                pre_submit=refresh_timeout,
             )
         except (ClientError, RuntimeError) as error:
             if has_credential_expiry_signature(str(error)):
@@ -634,12 +652,21 @@ def handler(event: dict, _context: object) -> dict:
                 result["codebuild_build_id"] = codebuild_build_id
         # This durable acknowledgement is the authoritative boundary. Nothing
         # below it may classify an accepted engine execution as unsubmitted.
-        _persist_submission_acknowledgement(
-            event=event,
-            account_id=binding.account_id,
-            result=result,
-            state_location=f"s3://{effective_state_bucket}/{effective_state_key}",
-        )
+        try:
+            _persist_submission_acknowledgement(
+                event=event,
+                account_id=binding.account_id,
+                result=result,
+                state_location=f"s3://{effective_state_bucket}/{effective_state_key}",
+            )
+        except (BotoCoreError, ClientError, RunRegistryError, ValueError) as error:
+            # The engine has the job, so this is not a failed command and permits no retry.
+            logger.error(
+                "accepted submission not recorded: %s",
+                type(error).__name__,
+                extra={"run_id": event.get("run_id"), "trigger_id": execution_id},
+            )
+            raise EngineAckError(ENGINE_SUBMISSION_UNKNOWN) from None
     finally:
         if clone_dir:
             cleanup_clone(clone_dir)

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from botocore.exceptions import ClientError  # type: ignore[import-not-found]
@@ -140,8 +141,13 @@ def record_folder_submission_notification(
     notification_status: str,
     notification_error: str | None = None,
     execution_target: str | None = None,
+    codebuild_build_id: str | None = None,
 ) -> None:
-    """Record notification outcome without changing accepted submission status."""
+    """Record notification outcome without changing accepted submission status.
+
+    A build that was found after acceptance is added once. Another build for the same
+    submission is refused, and then the row stays as it is.
+    """
     if notification_status not in {"succeeded", "failed", "skipped", "not_applicable"}:
         raise ValueError("invalid submission notification status")
     values: dict[str, Any] = {
@@ -161,12 +167,17 @@ def record_folder_submission_notification(
     if execution_target is not None:
         expression += ", execution_target = :execution_target"
         values[":execution_target"] = normalize_mutation_execution_target(execution_target)
+    condition = "attribute_exists(pk) AND execution_id = :execution_id AND #status = :accepted"
+    if codebuild_build_id is not None:
+        expression += ", codebuild_build_id = :codebuild_build_id"
+        condition += (
+            " AND (attribute_not_exists(codebuild_build_id) OR codebuild_build_id = :codebuild_build_id)"
+        )
+        values[":codebuild_build_id"] = codebuild_build_id
     _shared._table().update_item(
         Key={"pk": run_pk(run_id), "sk": folder_submission_sk(folder, attempt)},
         UpdateExpression=expression,
-        ConditionExpression=(
-            "attribute_exists(pk) AND execution_id = :execution_id AND #status = :accepted"
-        ),
+        ConditionExpression=condition,
         ExpressionAttributeNames={"#status": "status"},
         ExpressionAttributeValues={**values, ":accepted": "accepted"},
     )
@@ -459,3 +470,50 @@ def get_folder_attempt(run_id: str, folder: str, attempt: int) -> dict[str, Any]
     if not item or is_expired(item):
         return None
     return item
+
+
+LOST_RESULT_ERROR = "sent, no result recorded"
+# Only an expired credential gives a folder a second attempt.
+_LATEST_ATTEMPTS_FIRST = (1, 0)
+
+
+@dataclass(frozen=True)
+class FolderEvidence:
+    """The latest attempt of one folder that the registry knows about."""
+
+    folder: str
+    attempt: int = 0
+    submission: dict[str, Any] | None = None
+    record: dict[str, Any] | None = None
+
+    @property
+    def lost(self) -> bool:
+        """The executor accepted this attempt and nothing recorded how it ended."""
+        return self.submission is not None and self.record is None
+
+
+def get_latest_folder_evidence(run_id: str, folder: str) -> FolderEvidence:
+    """Read the newest submission or result of a folder. An older attempt never answers for a newer one."""
+    for attempt in _LATEST_ATTEMPTS_FIRST:
+        record = get_folder_attempt(run_id, folder, attempt)
+        submission = get_folder_submission(run_id, folder, attempt)
+        if record or submission:
+            return FolderEvidence(folder, attempt, submission, record)
+    return FolderEvidence(folder)
+
+
+def record_lost_folder_result(run_id: str, evidence: FolderEvidence, *, step_index: int = 1) -> None:
+    """Close an accepted attempt as unknown, under the identity that its own submission recorded."""
+    submission = evidence.submission
+    if submission is None or evidence.record is not None:
+        raise ValueError("only an accepted attempt without a result can be closed as unknown")
+    put_folder_record(
+        run_id=run_id,
+        folder=evidence.folder,
+        account_id=str(submission.get("account_id") or ""),
+        execution_id=str(submission["execution_id"]),
+        attempt=evidence.attempt,
+        status="unknown",
+        outcome={"status": "unknown", "error": LOST_RESULT_ERROR},
+        step_index=step_index,
+    )

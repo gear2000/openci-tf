@@ -165,7 +165,11 @@ def _render_pipeline_failure_body(
     _patch_render_env(monkeypatch, client)
     monkeypatch.setattr(run_registry, "list_folder_records", lambda _run: [row])
     monkeypatch.setattr(run_registry, "get_run", lambda _run: {})
-    monkeypatch.setattr(run_registry, "get_folder_submission", lambda *_: None)
+    for module in (run_registry, run_registry.folders):
+        monkeypatch.setattr(module, "get_folder_submission", lambda *_: None)
+        monkeypatch.setattr(
+            module, "get_folder_attempt", lambda _run, _folder, attempt: row if row["attempt"] == attempt else None
+        )
     monkeypatch.setattr(render, "_verified_manifest", lambda *_a, **_k: None)
     monkeypatch.setattr(render, "_stopped_mutation_links", lambda *_a, **_k: ({}, frozenset(), {}))
     monkeypatch.setattr(render.run_lock, "release_all", lambda *_a, **_k: None)

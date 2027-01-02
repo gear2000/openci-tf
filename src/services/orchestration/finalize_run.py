@@ -12,14 +12,13 @@ from typing import Any
 from botocore.exceptions import BotoCoreError, ClientError  # type: ignore[import-not-found]
 
 from src.core.logging import get_logger
-from src.domain.engine.outer_map_state import merge_map_item
 from src.domain.locks import run_lock
 from src.domain.run.outcome import normalize_map_outcome
 from src.platform.aws.dynamo_resource import dynamo_table
-from src.platform.aws.run_registry import (
-    finalize_run_if_running,
-    get_folder_attempt,
-    put_folder_record,
+from src.platform.aws.run_registry import finalize_run_if_running, get_folder_attempt, put_folder_record
+from src.platform.aws.run_registry.folders import (
+    get_latest_folder_evidence,
+    record_lost_folder_result,
 )
 from src.platform.aws.run_registry.step_index import registry_step_index_from_state
 
@@ -127,22 +126,24 @@ def _persist_one_folder(event: dict[str, Any], item: dict[str, Any]) -> str | No
     return f"{folder}: persistence failed"
 
 
-def _rehydrate_map_item(event: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
-    compact_execution_id = item.get("e")
-    if isinstance(compact_execution_id, str) and compact_execution_id:
-        map_shared = event.get("map_shared")
-        if isinstance(map_shared, dict):
-            return merge_map_item(map_shared, item)
-        return {
-            **item,
-            "execution_id": compact_execution_id,
-            "account_binding": item.get("b"),
-            "folder_config": item.get("c"),
-        }
-    return item
+def _close_lost_folder(event: dict[str, Any], item: dict[str, Any]) -> str | None:
+    """Record an accepted folder without a result as unknown. A folder that never started gets no row."""
+    run_id, folder = _event_run_id(event), str(item["folder"])
+    # An apply or destroy run is one step, and its folders take the step from the run.
+    step_source = event if event.get("action") in {"apply", "destroy"} else item
+    try:
+        evidence = get_latest_folder_evidence(run_id, folder)
+        if evidence.lost:
+            record_lost_folder_result(
+                run_id, evidence, step_index=registry_step_index_from_state(step_source.get("step_index"))
+            )
+    except (ClientError, BotoCoreError, OSError, ValueError, RuntimeError) as error:
+        return f"{folder}: lost result not recorded: {type(error).__name__}"
+    return None
 
 
 def _persist_folder_outcomes(event: dict[str, Any]) -> list[str]:
+    run_id = _event_run_id(event)
     errors: list[str] = []
     seen_folders: set[str] = set()
     for item in event.get("outcomes") or []:
@@ -155,34 +156,12 @@ def _persist_folder_outcomes(event: dict[str, Any]) -> list[str]:
         error = _persist_one_folder(event, item)
         if error:
             errors.append(error)
-    for item in event.get("map_items") or []:
-        if not isinstance(item, dict):
-            continue
-        folder = item.get("folder")
-        if not isinstance(folder, str) or folder in seen_folders:
-            continue
-        rehydrated = _rehydrate_map_item(event, item)
-        execution_id = (
-            rehydrated.get("execution_id")
-            or rehydrated.get("exec_id")
-            or item.get("execution_id")
-            or item.get("exec_id")
-        )
-        if not isinstance(execution_id, str) or not execution_id:
-            execution_id = f"missing-{folder}"
-        synthesized = {
-            "folder": folder,
-            "account_id": rehydrated.get("account_id") or item.get("account_id") or "",
-            "execution_id": execution_id,
-            "attempt": rehydrated.get("attempt") or item.get("attempt") or 0,
-            "status": "failed",
-            "succeeded": False,
-            "outcome": {"succeeded": False, "error": "missing map outcome"},
-            "step_index": rehydrated.get("step_index") or item.get("step_index"),
-        }
-        error = _persist_one_folder(event, synthesized)
-        if error:
-            errors.append(error)
+    if run_id and os.environ.get("RUN_REGISTRY_TABLE_NAME"):
+        for item in event.get("map_items") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("folder"), str):
+                continue
+            if item["folder"] not in seen_folders and (error := _close_lost_folder(event, item)):
+                errors.append(error)
     return errors
 
 

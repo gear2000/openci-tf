@@ -13,6 +13,13 @@ from src.domain.cmd_builder.installers import (
 )
 from src.domain.cmd_builder.plan_flags import validate_plan_flag
 from src.domain.engine.artifact_paths import artifact_names
+from src.domain.engine.output_limit import (
+    MAX_STAGE_OUTPUT_JSON_BYTES,
+    OUTCOME_TAG,
+    OUTPUT_CUT,
+    OUTPUT_LIMITER,
+    SAVING_FILES,
+)
 
 _SAFE_VERBS = frozenset({"plan", "report", "drift", "plan_destroy", "apply", "destroy"})
 
@@ -74,6 +81,45 @@ curl_with_retry() {
 }
 '''.strip()
 
+# Runs one command, saves all of its output and prints the start of it. The command keeps
+# running when the limiter stops. Its own exit code decides, and not one of the pipe.
+_RUN_STAGE_HELPER = r'''
+outcome_stage=setup
+command_exit=null
+output_cut=false
+output_limiter=__LIMITER__
+run_stage() {
+  local file="$2" code codes
+  outcome_stage="$1"
+  shift 2
+  set +e
+  "$@" 2>&1 | tee "$file" | {
+    command python3 -I -c "$output_limiter" __MAX_BYTES__
+    code=$?
+    cat >/dev/null
+    exit "$code"
+  }
+  codes=("${PIPESTATUS[@]}")
+  set -e
+  if [ "${codes[2]}" -ne 0 ]; then
+    output_cut=true
+    if [ "${codes[2]}" -ne 3 ]; then printf '\n%s\n' __CUT__; fi
+  fi
+  code="${codes[0]}"
+  # A plan that found changes is not a failure.
+  if [ "$code" -eq 2 ] && [[ " $* " == *" -detailed-exitcode "* ]]; then code=0; fi
+  case "$outcome_stage" in plan|apply|destroy) command_exit="$code" ;; esac
+  if [ "$code" -eq 0 ] && [ "${codes[1]}" -ne 0 ]; then
+    echo "Error: could not save the output of $outcome_stage" >&2
+    outcome_stage="saving output"
+    return 1
+  fi
+  return "${codes[0]}"
+}
+'''.strip().replace("__LIMITER__", shlex.quote(OUTPUT_LIMITER)).replace(
+    "__MAX_BYTES__", str(MAX_STAGE_OUTPUT_JSON_BYTES)
+).replace("__CUT__", shlex.quote(OUTPUT_CUT))
+
 _RUN_SETUP = """
 # Native CLI arguments can change plan mode, state locking or the pinned input.
 unset "${!TF_CLI_ARGS@}"
@@ -84,18 +130,24 @@ if [[ -n "${ARTIFACTS_DIR:-}" && ! "$ARTIFACTS_DIR" -ef /tmp ]]; then
 fi
 
 _on_exit() {
-  exit_status=$?
+  script_exit=$?
   if [ "$#" -eq 1 ]; then rm -rf -- "$1"; fi
   if [ -n "${_OPENCI_TF_GIT_ASKPASS:-}" ] && [ -f "${_OPENCI_TF_GIT_ASKPASS}" ]; then
     rm -f "${_OPENCI_TF_GIT_ASKPASS}"
   fi
   set +e
+  if [ "$script_exit" -ne 0 ]; then printf '\\n%s\\n' __SAVING_FILES__; fi
   upload_artifacts
   upload_status=$?
-  if [ "$exit_status" -eq 0 ] && [ "$upload_status" -ne 0 ]; then
+  if [ "$script_exit" -ne 0 ] || [ "$upload_status" -ne 0 ]; then
+    # Nothing may be printed after this line.
+    printf '\\n{"__OUTCOME_TAG__":{"stage":"%s","exit":%d,"command_exit":%s,"upload_exit":%d,"cut":%s}}\\n' \\
+      "$outcome_stage" "$script_exit" "$command_exit" "$upload_status" "$output_cut"
+  fi
+  if [ "$script_exit" -eq 0 ] && [ "$upload_status" -ne 0 ]; then
     exit "$upload_status"
   fi
-  exit "$exit_status"
+  exit "$script_exit"
 }
 trap _on_exit EXIT
 if [ -n "${GITHUB_TOKEN:-}" ]; then
@@ -118,7 +170,7 @@ OPENCI_TF_ASKPASS_EOF
   chmod +x "${_OPENCI_TF_GIT_ASKPASS}"
   export GIT_ASKPASS="${_OPENCI_TF_GIT_ASKPASS}"
 fi
-""".strip()
+""".strip().replace("__SAVING_FILES__", shlex.quote(SAVING_FILES)).replace("__OUTCOME_TAG__", OUTCOME_TAG)
 
 _PLAN_ARTIFACT_HELPER = r'''
 upload_plan_binary_artifact() {
@@ -361,6 +413,7 @@ def _render_plan_checks(params: ScriptParams, output_path: str) -> str:
     if not params.check_digests or not params.rules_pin or not params.execution_budget:
         raise ValueError("plan checks require verified files, rules pin and execution budget")
     return rf'''
+outcome_stage="plan checks"
 check_file="${{ARTIFACTS_DIR:?}}/checks.json"
 rm -f -- "$check_file"
 checks_started=1
@@ -447,14 +500,14 @@ def _render_plan_like(params: ScriptParams) -> str:
         plan_artifact_helper = _DESTROY_PLAN_ARTIFACT_HELPER
         plan_setup = 'plan_dir="${ARTIFACTS_DIR:-/tmp}/binary-plan"\nmkdir -p "$plan_dir"\nplan_file="$plan_dir/destroy.plan.tfplan"'
         out_flag = ' -destroy -out="$plan_file"'
-        plan_upload = "\nupload_destroy_plan_binary_artifact"
+        plan_upload = '\noutcome_stage="plan upload"\nupload_destroy_plan_binary_artifact'
         output_path = "destroy.plan.out"
         command = "plan"
     elif plan_enabled:
         plan_artifact_helper = _PLAN_ARTIFACT_HELPER
         plan_setup = 'plan_dir="${ARTIFACTS_DIR:-/tmp}/binary-plan"\nmkdir -p "$plan_dir"\nplan_file="$plan_dir/plan.tfplan"'
         out_flag = ' -out="$plan_file"'
-        plan_upload = "\nupload_plan_binary_artifact"
+        plan_upload = '\noutcome_stage="plan upload"\nupload_plan_binary_artifact'
         output_path = "tf/plan.out"
     else:
         plan_artifact_helper = ""
@@ -464,10 +517,8 @@ def _render_plan_like(params: ScriptParams) -> str:
         output_path = "tf/plan.out"
     plan_checks = _render_plan_checks(params, output_path)
     scan_block = """
-set +e
-tfsec . --format json --soft-fail --out "${ARTIFACTS_DIR:-/tmp}/tfsec.json"
-tfsec_status=$?
-set -e
+tfsec_status=0
+run_stage scan /dev/null tfsec . --format json --soft-fail --out "${ARTIFACTS_DIR:-/tmp}/tfsec.json" || tfsec_status=$?
 if [ "$tfsec_status" -ne 0 ]; then
   echo "Error: tfsec failed with exit code ${tfsec_status}" >&2
   exit "$tfsec_status"
@@ -482,10 +533,8 @@ if [ "$tfsec_output_status" -ne 0 ]; then
   exit "$tfsec_output_status"
 fi
 if [ -n "${INFRACOST_API_KEY:-}" ]; then
-  set +e
-  infracost breakdown --path . --format json --out-file "${ARTIFACTS_DIR:-/tmp}/infracost.json"
-  infracost_status=$?
-  set -e
+  infracost_status=0
+  run_stage scan /dev/null infracost breakdown --path . --format json --out-file "${ARTIFACTS_DIR:-/tmp}/infracost.json" || infracost_status=$?
   if [ "$infracost_status" -ne 0 ]; then
     echo "Error: infracost failed with exit code ${infracost_status}" >&2
     exit "$infracost_status"
@@ -535,6 +584,7 @@ upload_artifacts() {{
   done
   return "$upload_failed"
 }}
+{_RUN_STAGE_HELPER}
 {plan_artifact_helper}
 {_RUN_SETUP}
 {_stage_checks(params)}
@@ -544,12 +594,10 @@ cd {workdir}
 mkdir -p "${{ARTIFACTS_DIR:-/tmp}}"
 mkdir -p "${{ARTIFACTS_DIR:-/tmp}}/tf"
 {plan_setup}
-{tool} init -no-color -backend-config=use_lockfile=true 2>&1 | tee "${{ARTIFACTS_DIR:-/tmp}}/init.out"
-{tool} validate -no-color 2>&1 | tee "${{ARTIFACTS_DIR:-/tmp}}/validate.out"
-set +e
-{tool} {command}{out_flag} -no-color{detailed} {flags} 2>&1 | tee "${{ARTIFACTS_DIR:-/tmp}}/{output_path}"
-status=$?
-set -e
+run_stage init "${{ARTIFACTS_DIR:-/tmp}}/init.out" {tool} init -no-color -backend-config=use_lockfile=true
+run_stage validate "${{ARTIFACTS_DIR:-/tmp}}/validate.out" {tool} validate -no-color
+status=0
+run_stage plan "${{ARTIFACTS_DIR:-/tmp}}/{output_path}" {tool} {command}{out_flag} -no-color{detailed} {flags} || status=$?
 if [ {str(drift).lower()} = true ]; then
   if [ "$status" -eq 2 ]; then
     printf '%s\\n' '{{"drift":true}}' > "${{ARTIFACTS_DIR:-/tmp}}/drift.json"
@@ -607,30 +655,24 @@ upload_artifacts() {{
   done
   return "$upload_failed"
 }}
+{_RUN_STAGE_HELPER}
 {_APPLY_PLAN_HELPER}
 {_RUN_SETUP}
 {installers}
 export PATH={directory}:$PATH
 cd {workdir}
 mkdir -p "${{ARTIFACTS_DIR:-/tmp}}"
-{tool} init -no-color -backend-config=use_lockfile=true 2>&1 | tee "${{ARTIFACTS_DIR:-/tmp}}/init.out"
-{tool} validate -no-color 2>&1 | tee "${{ARTIFACTS_DIR:-/tmp}}/validate.out"
+run_stage init "${{ARTIFACTS_DIR:-/tmp}}/init.out" {tool} init -no-color -backend-config=use_lockfile=true
+run_stage validate "${{ARTIFACTS_DIR:-/tmp}}/validate.out" {tool} validate -no-color
+outcome_stage="pinned plan download"
 export PLAN_FILE="${{ARTIFACTS_DIR:-/tmp}}/binary-plan/pinned.plan.tfplan"
 download_and_verify_pinned_plan
-set +e
-{tool} show -no-color "$PINNED_PLAN_FILE" 2>&1 | tee "${{ARTIFACTS_DIR:-/tmp}}/plan-show.out"
-show_status=$?
-set -e
+show_status=0
+run_stage show "${{ARTIFACTS_DIR:-/tmp}}/plan-show.out" {tool} show -no-color "$PINNED_PLAN_FILE" || show_status=$?
 if [ "$show_status" -ne 0 ]; then
   exit "$show_status"
 fi
-set +e
-{tool} apply -no-color "$PINNED_PLAN_FILE" 2>&1 | tee "${{ARTIFACTS_DIR:-/tmp}}/{output_name}"
-status=$?
-set -e
-if [ "$status" -ne 0 ]; then
-  exit "$status"
-fi
+run_stage {params.verb} "${{ARTIFACTS_DIR:-/tmp}}/{output_name}" {tool} apply -no-color "$PINNED_PLAN_FILE"
 '''
 
 

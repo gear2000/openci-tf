@@ -1,17 +1,85 @@
 {
-  "StartAt": "ValidateAction",
+  "StartAt": "CheckAction",
   "States": {
-    "BookkeepCredentialRetry": {
+    "CheckAction": {
+      "Choices": [
+        {
+          "Next": "SubmitJob",
+          "StringEquals": "plan",
+          "Variable": "$.action"
+        },
+        {
+          "Next": "SubmitJob",
+          "StringEquals": "plan_destroy",
+          "Variable": "$.action"
+        },
+        {
+          "Next": "SubmitJob",
+          "StringEquals": "drift",
+          "Variable": "$.action"
+        },
+        {
+          "Next": "SubmitJob",
+          "StringEquals": "report",
+          "Variable": "$.action"
+        }
+      ],
+      "Default": "RecordWhyFolderStopped",
+      "Type": "Choice"
+    },
+    "FolderStopped": {
+      "CausePath": "$.failure.failure_cause",
+      "Error": "FolderExecutionFailed",
+      "Type": "Fail"
+    },
+    "LookForResult": {
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "CredentialExpiredError"
+          ],
+          "Next": "WhatHappened",
+          "ResultPath": "$.error"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "RecordWhyFolderStopped",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Comment": "Looks for the finished marker of the executor.",
+      "Next": "WhatHappened",
+      "Resource": "arn:aws:lambda:us-east-1:123456789012:function:mock",
+      "ResultPath": "$.probe",
+      "Retry": [
+        {
+          "BackoffRate": 2,
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3
+        }
+      ],
+      "Type": "Task"
+    },
+    "RecordRetry": {
       "Catch": [
         {
           "ErrorEquals": [
             "States.ALL"
           ],
-          "Next": "WriteFailureManifestFailed",
+          "Next": "RetryNotRecorded",
           "ResultPath": "$.error"
         }
       ],
-      "Next": "PrepareAndSubmit",
+      "Comment": "The credential expired before a change could start. Records one new attempt.",
+      "Next": "SubmitJob",
       "Parameters": {
         "event.$": "$",
         "execution_started_at.$": "$$.Execution.StartTime"
@@ -30,17 +98,58 @@
       ],
       "Type": "Task"
     },
-    "Collect": {
+    "RecordWhyFolderStopped": {
       "Catch": [
         {
           "ErrorEquals": [
             "States.ALL"
           ],
-          "Next": "WriteFailureManifest",
+          "Next": "StopNotRecorded",
           "ResultPath": "$.error"
         }
       ],
+      "Comment": "Stores the reason and the links of the folder that stopped.",
+      "Next": "FolderStopped",
+      "Parameters": {
+        "event.$": "$",
+        "execution_started_at.$": "$$.Execution.StartTime"
+      },
+      "Resource": "arn:aws:lambda:us-east-1:123456789012:function:mock",
+      "ResultPath": "$.failure",
+      "Retry": [
+        {
+          "BackoffRate": 2,
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3
+        }
+      ],
+      "Type": "Task"
+    },
+    "ResultReturned": {
+      "Comment": "A stored result goes back to the parent workflow. It can be a failed one.",
       "End": true,
+      "Type": "Pass"
+    },
+    "RetryNotRecorded": {
+      "Cause": "The expired credential needs a new attempt and it could not be recorded. Nothing was sent again.",
+      "Error": "RetryNotRecorded",
+      "Type": "Fail"
+    },
+    "SaveFolderEvidence": {
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "RecordWhyFolderStopped",
+          "ResultPath": "$.error"
+        }
+      ],
+      "Comment": "Checks the files of the run and stores the folder result once.",
+      "Next": "ResultReturned",
       "Parameters": {
         "account_id.$": "$.account_id",
         "action.$": "$.action",
@@ -76,69 +185,82 @@
       ],
       "Type": "Task"
     },
-    "FolderExecutionFailed": {
-      "CausePath": "$.failure.failure_cause",
-      "Error": "FolderExecutionFailed",
+    "StopNotRecorded": {
+      "Cause": "The folder stopped and the reason could not be stored.",
+      "Error": "WriteFailureManifestFailed",
       "Type": "Fail"
     },
-    "PrepareAndSubmit": {
+    "SubmitJob": {
       "Catch": [
         {
           "ErrorEquals": [
             "CredentialExpiredError"
           ],
-          "Next": "RouteProbeOutcome",
+          "Next": "WhatHappened",
           "ResultPath": "$.error"
         },
         {
           "ErrorEquals": [
             "States.ALL"
           ],
-          "Next": "WriteFailureManifest",
+          "Next": "RecordWhyFolderStopped",
           "ResultPath": "$.error"
         }
       ],
-      "Next": "ProbeDone",
+      "Comment": "Sends the work to the executor once.",
+      "Next": "LookForResult",
       "Resource": "arn:aws:lambda:us-east-1:123456789012:function:mock",
       "ResultPath": "$.result",
       "Type": "Task"
     },
-    "ProbeDone": {
+    "WaitBeforeChecking": {
+      "Comment": "The early wake-up is not available, so look again after a fixed time.",
+      "Next": "LookForResult",
+      "Seconds": 30,
+      "Type": "Wait"
+    },
+    "WaitForResult": {
       "Catch": [
         {
           "ErrorEquals": [
-            "CredentialExpiredError"
+            "States.Timeout"
           ],
-          "Next": "RouteProbeOutcome",
-          "ResultPath": "$.error"
+          "Next": "LookForResult",
+          "ResultPath": null
         },
         {
           "ErrorEquals": [
             "States.ALL"
           ],
-          "Next": "WriteFailureManifest",
-          "ResultPath": "$.error"
+          "Next": "WaitBeforeChecking",
+          "ResultPath": null
         }
       ],
-      "Next": "RouteProbeOutcome",
-      "Resource": "arn:aws:lambda:us-east-1:123456789012:function:mock",
-      "ResultPath": "$.probe",
-      "Retry": [
-        {
-          "BackoffRate": 2,
-          "ErrorEquals": [
-            "Lambda.ServiceException",
-            "Lambda.AWSLambdaException",
-            "Lambda.SdkClientException",
-            "Lambda.TooManyRequestsException"
-          ],
-          "IntervalSeconds": 1,
-          "MaxAttempts": 3
-        }
-      ],
+      "Comment": "The executor is still working. A finished marker ends this wait early.",
+      "Next": "LookForResult",
+      "Parameters": {
+        "Item": {
+          "expire_ttl": {
+            "N.$": "$.probe.wake_expire_ttl"
+          },
+          "pk": {
+            "S.$": "States.Format('wake#{}', $.probe.exec_id)"
+          },
+          "sk": {
+            "S": "meta"
+          },
+          "task_token": {
+            "S.$": "$$.Task.Token"
+          }
+        },
+        "TableName": "openci-tf-run-registry"
+      },
+      "Resource": "arn:aws:states:::aws-sdk:dynamodb:putItem.waitForTaskToken",
+      "ResultPath": null,
+      "TimeoutSecondsPath": "$.probe.poll_seconds",
       "Type": "Task"
     },
-    "RouteProbeOutcome": {
+    "WhatHappened": {
       "Choices": [
         {
           "And": [
@@ -167,7 +289,7 @@
               "Variable": "$.attempt"
             }
           ],
-          "Next": "BookkeepCredentialRetry"
+          "Next": "RecordRetry"
         },
         {
           "And": [
@@ -176,7 +298,7 @@
               "Variable": "$.error.Error"
             }
           ],
-          "Next": "WriteFailureManifest"
+          "Next": "RecordWhyFolderStopped"
         },
         {
           "And": [
@@ -201,7 +323,7 @@
               "Variable": "$.probe.wake_expire_ttl"
             }
           ],
-          "Next": "WaitForWake"
+          "Next": "WaitForResult"
         },
         {
           "And": [
@@ -214,7 +336,7 @@
               "Variable": "$.probe.probe_status"
             }
           ],
-          "Next": "WaitBeforeProbe"
+          "Next": "WaitBeforeChecking"
         },
         {
           "And": [
@@ -251,7 +373,7 @@
               "Variable": "$.probe.attempt"
             }
           ],
-          "Next": "BookkeepCredentialRetry"
+          "Next": "RecordRetry"
         },
         {
           "And": [
@@ -264,7 +386,7 @@
               "Variable": "$.probe.probe_status"
             }
           ],
-          "Next": "Collect"
+          "Next": "SaveFolderEvidence"
         },
         {
           "And": [
@@ -277,7 +399,7 @@
               "Variable": "$.probe.probe_status"
             }
           ],
-          "Next": "Collect"
+          "Next": "SaveFolderEvidence"
         },
         {
           "And": [
@@ -290,116 +412,12 @@
               "Variable": "$.probe.probe_status"
             }
           ],
-          "Next": "WriteFailureManifest"
+          "Next": "RecordWhyFolderStopped"
         }
       ],
-      "Default": "WriteFailureManifest",
+      "Comment": "Current errors and retries before a stale pending probe can keep waiting.",
+      "Default": "RecordWhyFolderStopped",
       "Type": "Choice"
-    },
-    "ValidateAction": {
-      "Choices": [
-        {
-          "Next": "PrepareAndSubmit",
-          "StringEquals": "plan",
-          "Variable": "$.action"
-        },
-        {
-          "Next": "PrepareAndSubmit",
-          "StringEquals": "plan_destroy",
-          "Variable": "$.action"
-        },
-        {
-          "Next": "PrepareAndSubmit",
-          "StringEquals": "drift",
-          "Variable": "$.action"
-        },
-        {
-          "Next": "PrepareAndSubmit",
-          "StringEquals": "report",
-          "Variable": "$.action"
-        }
-      ],
-      "Default": "WriteFailureManifest",
-      "Type": "Choice"
-    },
-    "WaitBeforeProbe": {
-      "Next": "ProbeDone",
-      "Seconds": 30,
-      "Type": "Wait"
-    },
-    "WaitForWake": {
-      "Catch": [
-        {
-          "ErrorEquals": [
-            "States.Timeout"
-          ],
-          "Next": "ProbeDone",
-          "ResultPath": null
-        },
-        {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
-          "Next": "WaitBeforeProbe",
-          "ResultPath": null
-        }
-      ],
-      "Next": "ProbeDone",
-      "Parameters": {
-        "Item": {
-          "expire_ttl": {
-            "N.$": "$.probe.wake_expire_ttl"
-          },
-          "pk": {
-            "S.$": "States.Format('wake#{}', $.probe.exec_id)"
-          },
-          "sk": {
-            "S": "meta"
-          },
-          "task_token": {
-            "S.$": "$$.Task.Token"
-          }
-        },
-        "TableName": "openci-tf-run-registry"
-      },
-      "Resource": "arn:aws:states:::aws-sdk:dynamodb:putItem.waitForTaskToken",
-      "ResultPath": null,
-      "TimeoutSecondsPath": "$.probe.poll_seconds",
-      "Type": "Task"
-    },
-    "WriteFailureManifest": {
-      "Catch": [
-        {
-          "ErrorEquals": [
-            "States.ALL"
-          ],
-          "Next": "WriteFailureManifestFailed",
-          "ResultPath": "$.error"
-        }
-      ],
-      "Next": "FolderExecutionFailed",
-      "Parameters": {
-        "event.$": "$",
-        "execution_started_at.$": "$$.Execution.StartTime"
-      },
-      "Resource": "arn:aws:lambda:us-east-1:123456789012:function:mock",
-      "ResultPath": "$.failure",
-      "Retry": [
-        {
-          "BackoffRate": 2,
-          "ErrorEquals": [
-            "States.ALL"
-          ],
-          "IntervalSeconds": 1,
-          "MaxAttempts": 3
-        }
-      ],
-      "Type": "Task"
-    },
-    "WriteFailureManifestFailed": {
-      "Cause": "failure manifest writer exhausted retries",
-      "Error": "WriteFailureManifestFailed",
-      "Type": "Fail"
     }
   }
 }

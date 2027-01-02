@@ -60,8 +60,8 @@ def test_folder_value_reaches_the_wait_state(monkeypatch: pytest.MonkeyPatch, se
     assert _pending(monkeypatch, folder_config=inner)["poll_seconds"] == seconds
     for lane in ("read", "apply", "destroy"):
         states = load_rendered_run_folder_definition(lane)["States"]
-        assert states["WaitForWake"]["TimeoutSecondsPath"] == "$.probe.poll_seconds"
-        assert states["WaitBeforeProbe"]["Seconds"] == 30
+        assert states["WaitForResult"]["TimeoutSecondsPath"] == "$.probe.poll_seconds"
+        assert states["WaitBeforeChecking"]["Seconds"] == 30
 
 
 @pytest.mark.parametrize("fields", [{}, {"folder_config": {"timeout": 300}}])
@@ -142,9 +142,9 @@ def test_late_marker_is_found_without_a_wake_up(monkeypatch: pytest.MonkeyPatch,
 
 @pytest.mark.parametrize(
     ("seconds", "left", "expected"),
-    [(45, 46, 45), (45, 45, 30), (45, 10, 30), (31, 31, 30), (30, 10, 30), (15, 10, 15)],
+    [(45, 46, 45), (45, 45, 30), (45, 10, 10), (31, 31, 30), (30, 10, 10), (15, 10, 10)],
 )
-def test_only_a_wait_above_30_that_reaches_the_deadline_changes(
+def test_only_a_wait_that_reaches_the_deadline_changes(
     monkeypatch: pytest.MonkeyPatch, seconds: int, left: int, expected: int
 ) -> None:
     monkeypatch.setattr(poll_done.time, "time", lambda: float(_START))

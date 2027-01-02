@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from botocore.exceptions import ClientError
 
+from src.domain.engine.execution_id import compose_execution_id
 from src.domain.engine.artifact_paths import expected_destroy_plan_artifact_uris, expected_plan_artifact_uris
 from src.domain.engine.manifest import BucketSet, ManifestBinding, build_manifest
 from src.domain.engine.run_artifact_layout import build_run_artifact_layout
@@ -93,7 +94,7 @@ class StoredRun:
             repo_name=REPO, run_id=run_id, folder_path=folder, action=action, pr_number=PR_NUMBER
         )
         self.prefix = layout.folder_keys.prefix
-        self.execution_id = f"{run_id}.{folder.replace('/', '-')}.{attempt}"
+        self.execution_id = compose_execution_id(run_id, folder, attempt)
         files = {"init.out": "Terraform has been successfully initialized!", "validate.out": "Success!"}
         if action in {"plan", "report"}:
             files |= _SCANS

@@ -307,9 +307,9 @@ def test_checks_entry_requires_rules_and_the_exact_folder_uri():
 
 
 def test_collect_asl_passes_pipeline_plan_focus():
-    collect_parameters = load_rendered_run_folder_definition("read")["States"]["Collect"]["Parameters"]
+    collect_parameters = load_rendered_run_folder_definition("read")["States"]["SaveFolderEvidence"]["Parameters"]
     assert collect_parameters["pipeline_plan_focus.$"] == "$.pipeline_plan_focus"
-    mutation_collect = load_rendered_run_folder_definition("apply")["States"]["CollectMutation"]["Parameters"]
+    mutation_collect = load_rendered_run_folder_definition("apply")["States"]["SaveFolderEvidence"]["Parameters"]
     assert mutation_collect["pipeline_plan_focus.$"] == "$.pipeline_plan_focus"
 
 

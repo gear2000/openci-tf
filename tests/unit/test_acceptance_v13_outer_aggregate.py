@@ -27,6 +27,7 @@ from src.domain.engine.artifact_paths import build_folder_artifact_keys, manifes
 from src.domain.engine.plan_artifacts import expected_plan_artifact_uris
 from src.domain.engine.result import ExecutionResult
 from src.domain.engine.summary import bounded_summary, build_outer_map_outcome
+from tests.helpers.asl_reachability import render_read_outer_definition
 from src.domain.run.outcome import normalize_map_outcome
 from src.services.render import handler as render_handler
 from src.services.run_folder import collect, write_failure_manifest
@@ -115,14 +116,10 @@ def test_every_outer_catch_discards_unbounded_aws_envelopes():
 
 
 def test_rendered_iterator_delegates_bounded_normalization_to_consumer_lambda():
-    iterator = _iterator_block()
-    assert "NormalizeMalformedChildOutcome" not in iterator
-    assert "MergeFolderOutcome" not in iterator
-    block = iterator.split("NormalizeFolderOutcome = {", 1)[1]
-    assert 'Type     = "Task"' in block
-    assert 'local.lambda_arns["render-pr"]' in block
-    assert "normalize_folder_outcome = true" in block
-    assert '"state.$"                = "$"' in block
+    keep = render_read_outer_definition()["States"]["RunFoldersTogether"]["Iterator"]["States"]["KeepFolderResult"]
+    assert keep["Type"] == "Task"
+    assert keep["Resource"].endswith(":mock-render")
+    assert keep["Parameters"] == {"normalize_folder_outcome": True, "state.$": "$"}
 
 
 def test_fifty_exact_production_successes_fit_aggregate_and_post_map_budget():

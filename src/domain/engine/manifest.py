@@ -944,6 +944,19 @@ def build_manifest(
     return manifest
 
 
+def with_failure_reason(manifest: dict[str, Any], reason: str) -> dict[str, Any]:
+    """Return a failed manifest with a better reason, and with the digest that belongs to it."""
+    changed = {**manifest, "failure_reason": _bound_failure_reason(reason)}
+    changed["manifest_sha256"] = _canonical_manifest_digest(changed)
+    validate_manifest_schema(
+        changed,
+        execution_id=changed["execution_id"],
+        pr_number=changed.get("pr_number"),
+        pointer_type=changed.get("pointer_type"),
+    )
+    return changed
+
+
 def build_failure_manifest(
     *,
     execution_id: str,

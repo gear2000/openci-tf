@@ -57,7 +57,7 @@ def _rendered_state_machine(lane: str = "read") -> dict[str, dict]:
 
 
 def test_collect_asl_passes_binding_dimensions():
-    collect_parameters = _rendered_state_machine()["Collect"]["Parameters"]
+    collect_parameters = _rendered_state_machine()["SaveFolderEvidence"]["Parameters"]
     for field in (
         "run_id",
         "repo_name",
@@ -72,7 +72,7 @@ def test_collect_asl_passes_binding_dimensions():
 
 def test_failure_manifest_task_receives_raw_state_and_execution_start():
     states = _rendered_state_machine()
-    assert states["WriteFailureManifest"]["Parameters"] == {
+    assert states["RecordWhyFolderStopped"]["Parameters"] == {
         "event.$": "$",
         "execution_started_at.$": "$$.Execution.StartTime",
     }
@@ -86,9 +86,9 @@ def test_failure_manifest_task_receives_raw_state_and_execution_start():
 
 def test_caught_credential_expiry_bookkeeps_evidence_before_retry():
     states = _rendered_state_machine()
-    prepare_catch = states["PrepareAndSubmit"]["Catch"][0]
-    assert prepare_catch["Next"] == "RouteProbeOutcome"
-    route_choices = states["RouteProbeOutcome"]["Choices"]
+    prepare_catch = states["SubmitJob"]["Catch"][0]
+    assert prepare_catch["Next"] == "WhatHappened"
+    route_choices = states["WhatHappened"]["Choices"]
     caught_retry = next(
         rule
         for rule in route_choices
@@ -98,8 +98,8 @@ def test_caught_credential_expiry_bookkeeps_evidence_before_retry():
             for item in rule.get("And", [])
         )
     )
-    assert caught_retry["Next"] == "BookkeepCredentialRetry"
-    assert states["BookkeepCredentialRetry"]["Next"] == "PrepareAndSubmit"
+    assert caught_retry["Next"] == "RecordRetry"
+    assert states["RecordRetry"]["Next"] == "SubmitJob"
 
 
 def _artifact_head_meta(
@@ -445,13 +445,19 @@ def test_finalizer_accepts_matching_authoritative_attempt_without_replay(monkeyp
 def test_finalizer_rehydrates_compact_map_items_without_execution_id_mismatch(monkeypatch):
     replay = Mock()
     monkeypatch.setenv("RUN_REGISTRY_TABLE_NAME", "registry")
+    preserved = {
+        "execution_id": "1787618846778.538c5fed.f445281ac67b.0",
+        "status": "failed",
+    }
+
+    monkeypatch.setattr(finalize_run, "get_folder_attempt", lambda *_args: preserved)
+    monkeypatch.setattr("src.platform.aws.run_registry.folders.get_folder_attempt", lambda *_args: preserved)
     monkeypatch.setattr(
-        finalize_run,
-        "get_folder_attempt",
-        lambda *_args: {
-            "execution_id": "1787618846778.538c5fed.f445281ac67b.0",
-            "status": "failed",
-        },
+        "src.platform.aws.run_registry.folders.get_folder_submission", lambda *_args: None
+    )
+    monkeypatch.setattr(
+        "src.platform.aws.run_registry.folders.get_folder_record",
+        lambda _run_id, folder: preserved if folder else None,
     )
     monkeypatch.setattr(finalize_run, "put_folder_record", replay)
     monkeypatch.setattr(
@@ -654,7 +660,7 @@ def test_poll_done_preserves_submitted_at_for_collect_transition(monkeypatch):
         object(),
     )
     assert result["submitted_at"] == submitted_at
-    collect_parameters = _rendered_state_machine()["Collect"]["Parameters"]
+    collect_parameters = _rendered_state_machine()["SaveFolderEvidence"]["Parameters"]
     assert collect_parameters["submitted_at.$"] == "$.probe.submitted_at"
 
 
@@ -826,7 +832,7 @@ def test_nfc_equivalent_folders_collapse_in_request():
     assert second.folders == ["é"]
 
 
-def test_finalizer_persists_missing_map_outcomes(monkeypatch):
+def test_finalizer_does_not_fabricate_failure_for_unstarted_map_item(monkeypatch):
     calls: list[str] = []
 
     def fake_put(**kwargs):
@@ -834,6 +840,13 @@ def test_finalizer_persists_missing_map_outcomes(monkeypatch):
 
     monkeypatch.setenv("RUN_REGISTRY_TABLE_NAME", "registry")
     monkeypatch.setattr(finalize_run, "get_folder_attempt", lambda *_args: None)
+    monkeypatch.setattr("src.platform.aws.run_registry.folders.get_folder_attempt", lambda *_args: None)
+    monkeypatch.setattr(
+        "src.platform.aws.run_registry.folders.get_folder_submission", lambda *_args: None
+    )
+    monkeypatch.setattr(
+        "src.platform.aws.run_registry.folders.get_folder_record", lambda *_args: None
+    )
     monkeypatch.setattr(finalize_run, "put_folder_record", fake_put)
     monkeypatch.setattr(
         finalize_run, "finalize_run_if_running", lambda *_args, **_kwargs: None
@@ -842,12 +855,13 @@ def test_finalizer_persists_missing_map_outcomes(monkeypatch):
     finalize_run.handler(
         {
             "run_id": "run",
-            "map_items": [{"folder": "infra/missing", "account_id": "123456789012"}],
+            "action": "apply",
+            "map_items": [{"folder": "infra/missing", "account_id": "123456789012", "e": "run.abc.0"}],
             "outcomes": [],
         },
         object(),
     )
-    assert "infra/missing" in calls
+    assert calls == []
 
 
 def test_render_defers_registry_terminalization_until_after_github(monkeypatch):
@@ -951,12 +965,12 @@ def test_incomplete_manifest_schema_rejected_even_with_digest():
 
 def test_unsafe_action_routes_raw_binding_fields_to_manifest_writer():
     states = _rendered_state_machine()
-    assert states["ValidateAction"]["Default"] == "WriteFailureManifest"
+    assert states["CheckAction"]["Default"] == "RecordWhyFolderStopped"
     assert "RejectUnsafeAction" not in states
 
 
 def test_credential_retry_task_preserves_prepare_inputs_as_one_typed_envelope():
-    task = _rendered_state_machine()["BookkeepCredentialRetry"]
+    task = _rendered_state_machine()["RecordRetry"]
     assert task["Parameters"] == {
         "event.$": "$",
         "execution_started_at.$": "$$.Execution.StartTime",

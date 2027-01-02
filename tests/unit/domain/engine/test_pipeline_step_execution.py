@@ -142,7 +142,7 @@ def test_readonly_pipeline_collect_attempts_match_render_pr_replay(
         f"{run_id}.f445281ac67b.0",
     ]
     collect_parameters = load_rendered_run_folder_definition("read")["States"][
-        "Collect"
+        "SaveFolderEvidence"
     ]["Parameters"]
     collect_step_path = collect_parameters.get("step_index.$")
     attempt_items = {

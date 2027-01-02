@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Config0, Inc.
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Mutation outer ItemSelector → inner CollectMutation pipeline_plan_focus wiring."""
+"""Mutation outer ItemSelector → inner SaveFolderEvidence pipeline_plan_focus wiring."""
 
 from __future__ import annotations
 
@@ -167,14 +167,14 @@ def _assert_mutation_collect_resolves(
 ) -> None:
     outer = render_mutation_outer_definition(outer_resource)
     inner = load_rendered_run_folder_definition(lane)
-    collect_parameters = inner["States"]["CollectMutation"]["Parameters"]
+    collect_parameters = inner["States"]["SaveFolderEvidence"]["Parameters"]
     state = {
         "map_shared": _map_shared(),
         "map_items": map_items,
         "folders": [item["folder"] for item in map_items],
         "step_index": step_index,
     }
-    item_selector = outer["States"]["RunFoldersSequential"]["ItemSelector"]
+    item_selector = outer["States"][f"{action.title()}FoldersInOrder"]["ItemSelector"]
     for map_item in map_items:
         inner_input = _resolve_item_selector(
             item_selector, state=state, map_item=map_item
@@ -199,14 +199,6 @@ def _assert_mutation_collect_resolves(
 def test_mutation_outer_item_selector_threads_pipeline_plan_focus_false(
     lane: str, outer_resource: str, action: str
 ):
-    block = (
-        __import__("pathlib").Path("infra/deploy/modules/openci_tf/step_function_mutation_outer.tf")
-        .read_text(encoding="utf-8")
-        .split("RunFoldersSequential = {", 1)[1]
-        .split("\n      }", 1)[0]
-    )
-    assert '"pipeline_plan_focus.$"' in block
-    assert '"$$.Map.Item.Value.pipeline_plan_focus"' in block
     map_item = _compact_mutation_item("infra/a", action=action)
     _assert_mutation_collect_resolves(
         lane=lane,
@@ -273,9 +265,9 @@ def test_read_focus_true_false_unchanged_by_mutation_fix():
 
 
 def test_live_regression_missing_pipeline_plan_focus_on_inner_input_fails_collect():
-    """Reproduce e625cc1 defect: CollectMutation JSONPath without producer field."""
+    """Reproduce e625cc1 defect: SaveFolderEvidence JSONPath without producer field."""
     inner = load_rendered_run_folder_definition("apply")
-    collect_parameters = inner["States"]["CollectMutation"]["Parameters"]
+    collect_parameters = inner["States"]["SaveFolderEvidence"]["Parameters"]
     inner_state = {
         "action": "apply",
         "repo_name": "org/repo",
